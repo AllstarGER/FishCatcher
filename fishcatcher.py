@@ -1589,21 +1589,27 @@ def process_mailbox(config):
 
 ALERT_MARKER = "/tmp/fishcatcher.alerted"
 ALERT_INTERVAL_SECONDS = 6 * 3600
+# Zuerst an Claude; Exit 0 übergeben, 3 Telegram direkt zugestellt, 1 nichts zugestellt.
+REPAIR_HELPER = os.environ.get(
+    "FISHCATCHER_REPAIR_HELPER", "/home/users/wao/www/werksarzt-online.de/portal/scripts/hand-to-repair.sh")
 
 
 def notify_failure(error):
-    """Telegram-Alarm bei Lauf-Abbruch, gedrosselt auf einmal pro 6 h."""
+    """Lauf-Abbruch an hand-to-repair.sh (Quelle fishcatcher), gedrosselt auf einmal pro 6 h."""
     try:
         if os.path.exists(ALERT_MARKER) and time.time() - os.path.getmtime(ALERT_MARKER) < ALERT_INTERVAL_SECONDS:
             return
-        open(ALERT_MARKER, "w").close()
-        subprocess.run(
-            ["/usr/local/bin/send-telegram-alert.sh", "Fishcatcher abgebrochen",
-             f"{type(error).__name__}: {str(error)[:300]}\nSiehe {LOG_FILE}"],
-            timeout=30, capture_output=True,
+        result = subprocess.run(
+            [REPAIR_HELPER, "fishcatcher", "Fishcatcher abgebrochen",
+             html.escape(f"{type(error).__name__}: {str(error)[:300]}\nSiehe {LOG_FILE}", quote=False)],
+            timeout=60, capture_output=True,
         )
+        if result.returncode in (0, 3):
+            open(ALERT_MARKER, "w").close()
+        else:
+            log.warning(f"Übergabe an hand-to-repair fehlgeschlagen (exit {result.returncode})")
     except Exception as alert_error:
-        log.warning(f"Telegram-Alarm fehlgeschlagen: {alert_error}")
+        log.warning(f"Übergabe an hand-to-repair fehlgeschlagen: {alert_error}")
 
 
 def main():

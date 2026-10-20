@@ -272,5 +272,27 @@ class FishcatcherFilterTests(unittest.TestCase):
         self.assertTrue(fc.requires_claude_review(msg))
 
 
+
+class NotifyFailureTests(unittest.TestCase):
+    def run_notify(self, marker, returncode):
+        with patch.object(fc, "ALERT_MARKER", marker), patch.object(fc, "REPAIR_HELPER", "/test/hand-to-repair.sh"), \
+                patch.object(fc.subprocess, "run", return_value=type("R", (), {"returncode": returncode})()) as run:
+            fc.notify_failure(RuntimeError("<kaputt>"))
+        return run
+
+    def test_hands_over_and_throttles(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            marker = pathlib.Path(d) / "alerted"
+            run = self.run_notify(str(marker), 1)
+            self.assertFalse(marker.exists())   # nothing delivered -> next run tries again
+            run = self.run_notify(str(marker), 3)
+            args = run.call_args.args[0]
+            self.assertEqual(args[:3], ["/test/hand-to-repair.sh", "fishcatcher", "Fishcatcher abgebrochen"])
+            self.assertIn("RuntimeError: &lt;kaputt&gt;", args[3])
+            self.assertTrue(marker.exists())
+            self.assertFalse(self.run_notify(str(marker), 0).called)   # 6-h throttle
+
+
 if __name__ == "__main__":
     unittest.main()
