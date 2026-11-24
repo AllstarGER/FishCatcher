@@ -294,5 +294,39 @@ class NotifyFailureTests(unittest.TestCase):
             self.assertFalse(self.run_notify(str(marker), 0).called)   # 6-h throttle
 
 
+
+def load_cleaner():
+    path = pathlib.Path(__file__).with_name("portal_auto_reply_cleaner.py")
+    spec = importlib.util.spec_from_file_location("portal_auto_reply_cleaner", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class ExpungeTests(unittest.TestCase):
+    class FakeMail:
+        def __init__(self, capabilities):
+            self.capabilities = capabilities  # imaplib (Python 3) liefert str, nicht bytes
+            self.calls = []
+
+        def uid(self, *args):
+            self.calls.append(("uid",) + args)
+            return "OK", [None]
+
+        def expunge(self):
+            self.calls.append(("expunge",))
+            return "OK", [None]
+
+    def test_uidplus_with_str_capabilities(self):
+        mail = self.FakeMail(("IMAP4REV1", "UIDPLUS"))
+        load_cleaner().expunge_deleted_uids(mail, [b"12938", b"12939"])
+        self.assertEqual(mail.calls, [("uid", "EXPUNGE", "12938,12939")])
+
+    def test_without_uidplus_falls_back_to_expunge(self):
+        mail = self.FakeMail(("IMAP4REV1",))
+        load_cleaner().expunge_deleted_uids(mail, [b"7"])
+        self.assertEqual(mail.calls, [("expunge",)])
+
+
 if __name__ == "__main__":
     unittest.main()

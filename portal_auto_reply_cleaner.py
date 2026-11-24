@@ -325,7 +325,7 @@ def expunge_deleted_uids(mail, uids: list[bytes]) -> None:
     if not uids:
         return
     uid_set = b",".join(uids).decode()
-    capabilities = {cap.decode(errors="replace").upper() for cap in getattr(mail, "capabilities", ())}
+    capabilities = {cap.upper() for cap in getattr(mail, "capabilities", ())}  # imaplib liefert str
     if "UIDPLUS" in capabilities:
         status, _ = mail.uid("EXPUNGE", uid_set)
         if status != "OK":
