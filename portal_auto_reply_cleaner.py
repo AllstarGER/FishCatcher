@@ -22,6 +22,8 @@ BACKEND_ENV_PATH = Path("/home/users/wao/www/werksarzt-online.de/portal/Health-C
 IMAP_CONFIG_PATH = Path("/opt/fishcatcher/config.ini")
 LOG_PATH = Path("/var/log/portal-auto-reply-cleaner.log")
 LOCK_PATH = Path("/tmp/portal-auto-reply-cleaner.lock")
+IMAP_DOWN_PATH = Path("/var/tmp/portal-auto-reply-cleaner.imap-unavailable")
+IMAP_DOWN_ALERT_AFTER = timedelta(minutes=30)
 LOCAL_TZ = ZoneInfo("Europe/Berlin")
 
 
@@ -337,6 +339,21 @@ def expunge_deleted_uids(mail, uids: list[bytes]) -> None:
         raise RuntimeError(f"EXPUNGE failed: {status}")
 
 
+def imap_unavailable(error) -> int:
+    # 1blu refuses logins for a few minutes now and then ("[UNAVAILABLE]", mostly in the morning).
+    # The next run retries anyway, so only an outage of 30 minutes is reported (cron mail, once).
+    now = datetime.now(LOCAL_TZ)
+    state = IMAP_DOWN_PATH.read_text().split() if IMAP_DOWN_PATH.exists() else []
+    since = datetime.fromisoformat(state[0]) if state else now
+    logging.warning("IMAP login unavailable since %s: %s", since.isoformat(timespec="minutes"), error)
+    if not state:
+        IMAP_DOWN_PATH.write_text(f"{since.isoformat()}\n")
+    elif len(state) == 1 and now - since >= IMAP_DOWN_ALERT_AFTER:
+        print(f"portal_auto_reply_cleaner: IMAP-Login seit {since:%d.%m. %H:%M} abgelehnt: {error}", file=sys.stderr)
+        IMAP_DOWN_PATH.write_text(f"{since.isoformat()} alerted\n")
+    return 0
+
+
 def run(args) -> int:
     setup_logging(args.verbose or args.dry_run)
     lock_file = acquire_lock(LOCK_PATH)
@@ -362,7 +379,13 @@ def run(args) -> int:
     imap_cfg = load_imap_config(args.imap_config)
     mail = imaplib.IMAP4_SSL(imap_cfg["server"], int(imap_cfg["port"]))
     try:
-        mail.login(imap_cfg["user"], imap_cfg["password"])
+        try:
+            mail.login(imap_cfg["user"], imap_cfg["password"])
+        except imaplib.IMAP4.error as error:
+            if "[UNAVAILABLE]" not in str(error):
+                raise
+            return imap_unavailable(error)
+        IMAP_DOWN_PATH.unlink(missing_ok=True)
         status, _ = mail.select(f'"{imap_cfg["folder"]}"', readonly=args.dry_run)
         if status != "OK":
             raise RuntimeError(f"Could not select IMAP folder {imap_cfg['folder']}: {status}")

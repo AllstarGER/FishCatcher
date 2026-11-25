@@ -328,5 +328,30 @@ class ExpungeTests(unittest.TestCase):
         self.assertEqual(mail.calls, [("expunge",)])
 
 
+class ImapUnavailableTests(unittest.TestCase):
+    def test_reports_only_after_30_minutes_and_only_once(self):
+        import contextlib, io, tempfile
+        from datetime import datetime, timedelta
+
+        cleaner = load_cleaner()
+        with tempfile.TemporaryDirectory() as tmp:
+            cleaner.IMAP_DOWN_PATH = pathlib.Path(tmp) / "down"
+
+            def run_once():
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), self.assertLogs(level="WARNING"):
+                    self.assertEqual(cleaner.imap_unavailable("[UNAVAILABLE] x"), 0)
+                return err.getvalue()
+
+            self.assertEqual(run_once(), "")  # first failure: only logged
+            self.assertTrue(cleaner.IMAP_DOWN_PATH.exists())
+            self.assertEqual(run_once(), "")  # still under 30 minutes
+
+            since = datetime.now(cleaner.LOCAL_TZ) - timedelta(minutes=31)
+            cleaner.IMAP_DOWN_PATH.write_text(since.isoformat() + "\n")
+            self.assertIn("IMAP-Login seit", run_once())
+            self.assertEqual(run_once(), "")  # no repeat while the outage lasts
+
+
 if __name__ == "__main__":
     unittest.main()
