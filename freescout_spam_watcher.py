@@ -38,7 +38,6 @@ from spam_watcher_common import (
     record_rescued_message,
     refresh_imap_capabilities,
     save_json_state,
-    send_telegram_notification,
 )
 
 CONFIG_PATH = os.path.join(BASE_DIR, "config.ini")
@@ -727,25 +726,18 @@ def main():
     if not args.dry_run:
         save_json_state(args.state_file, {"imap": state_imap, "freescout": state_fs})
 
-    report_text, rescued_count, review_count = format_report(imap_res, fs_res, dry_run=args.dry_run)
+    report_text, _, _ = format_report(imap_res, fs_res, dry_run=args.dry_run)
     log.info(report_text.replace("\n", " | "))
     print(report_text)
 
-    if not args.dry_run:
-        if rescued_count > 0 or review_count > 0:
-            title = (
-                f"FreeScout-Spam-Wächter: {rescued_count} gerettet"
-                + (f", {review_count} prüfen" if review_count else "")
-            )
-            send_telegram_notification(title, report_text, source="freescout-spam-watcher", logger=log)
-        if fatal_errors:
-            notify_watcher_error(
-                "freescout-spam-watcher",
-                "FreeScout-Spam-Wächter Fehler",
-                "\n".join(fatal_errors),
-                logger=log,
-            )
-            return 1
+    if not args.dry_run and fatal_errors:
+        notify_watcher_error(
+            "freescout-spam-watcher",
+            "FreeScout-Spam-Wächter Fehler",
+            "\n".join(fatal_errors),
+            logger=log,
+        )
+        return 1
 
     return 1 if fatal_errors else 0
 

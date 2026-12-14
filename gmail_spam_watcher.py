@@ -32,7 +32,6 @@ from spam_watcher_common import (
     quote_imap_mailbox,
     refresh_imap_capabilities,
     save_json_state,
-    send_telegram_notification,
 )
 
 LOCK_FILE = "/tmp/gmail-spam-watcher.lock"
@@ -403,16 +402,9 @@ def main():
     if not args.dry_run:
         save_json_state(args.state_file, {"entries": entries})
 
-    report_text, rescued_count, review_count = format_report(res, dry_run=args.dry_run)
+    report_text, _, _ = format_report(res, dry_run=args.dry_run)
     log.info(report_text.replace("\n", " | "))
     print(report_text)
-
-    if not args.dry_run and (rescued_count > 0 or review_count > 0):
-        title = (
-            f"Gmail-Spam-Wächter: {rescued_count} gerettet"
-            + (f", {review_count} prüfen" if review_count else "")
-        )
-        send_telegram_notification(title, report_text, source="gmail-spam-watcher", logger=log)
 
     return 0
 
