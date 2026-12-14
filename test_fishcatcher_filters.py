@@ -219,6 +219,59 @@ class FishcatcherFilterTests(unittest.TestCase):
             (1003.7, 5.0),
         )
 
+    def test_spamassassin_fallback_ignores_outlook_2004_12_and_body_ratios(self):
+        # Regression 2026-12-14: spamc-Timeout -> spamassassin -t druckt die
+        # gesamte Rohmail vor dem Report aus. Die alte Regex las '2004/12' aus
+        # 'http://schemas.microsoft.com/office/2004/12/omml' als Score 2004.0/12.0
+        # und verschob echte ASA-Teams-Einladungen (WWGLAS, Steinco) nach Spam.
+        sa_output_en = (
+            "Received: from mail.example.com\n"
+            "From: \"Krause, Frank - WWGLAS\" <frank.krause@wwglas.de>\n"
+            "Subject: ASA Sitzung\n"
+            "X-Spam-Status: No, score=-3.7 required=5.0 tests=DKIM_VALID,\n"
+            " SPF_PASS autolearn=ham\n"
+            "\n"
+            "<html xmlns:m=\"http://schemas.microsoft.com/office/2004/12/omml\">\n"
+            "Tel 0271 338/5855, Ref 2732/3654\n"
+            "X-Spam-Status: Yes, score=999.0 required=5.0\n"
+            "</html>\n\n"
+            "Content analysis details:   (-3.7 points, 5.0 required)\n"
+        )
+        self.assertEqual(fc.parse_spamassassin_score(sa_output_en, allow_bare_ratio=False), (-3.7, 5.0))
+        self.assertEqual(fc.parse_spamassassin_score(sa_output_en), (-3.7, 5.0))
+
+        sa_output_de = (
+            "From: Kunde <k@westmark.de>\n"
+            "X-Spam-Status: No,\n"
+            "\tscore=-2.4 required=5.0 tests=SPF_PASS\n"
+            "\n"
+            "Telefon 338/5855\n"
+            "Inhaltsanalyse im Detail:   (-2.4 Punkte, 5.0 ben\u00f6tigt)\n"
+        )
+        self.assertEqual(fc.parse_spamassassin_score(sa_output_de, allow_bare_ratio=False), (-2.4, 5.0))
+
+        # Body-only X-Spam-Status ohne echten Header/Report darf nicht zaehlen
+        spoofed_only = "From: a@b.de\nSubject: Hi\n\n2004/12\nX-Spam-Status: Yes, score=99.0 required=5.0\n"
+        self.assertIsNone(fc.parse_spamassassin_score(spoofed_only, allow_bare_ratio=False))
+
+    def test_spamassassin_fallback_handles_timeout_with_outlook_xml_body(self):
+        sa_out = (
+            "From: frank.krause@wwglas.de\n"
+            "X-Spam-Status: No, score=-3.7 required=5.0\n\n"
+            "xmlns:m=\"http://schemas.microsoft.com/office/2004/12/omml\"\n\n"
+            "Content analysis details:   (-3.7 points, 5.0 required)\n"
+        ).encode("utf-8")
+        local_sa = fc.subprocess.CompletedProcess(["/usr/bin/spamassassin", "-t"], 0, stdout=sa_out, stderr=b"")
+        with patch.object(
+            fc.subprocess,
+            "run",
+            side_effect=[fc.subprocess.TimeoutExpired(["/usr/bin/spamc"], 3), local_sa],
+        ):
+            result = fc.check_spamassassin(b"Subject: ASA Sitzung\n\n2004/12", make_spamassassin_config())
+        self.assertEqual(result["score"], -3.7)
+        self.assertEqual(result["threshold"], 5.0)
+        self.assertFalse(fc.is_spamassassin_spam(result, 8.0))
+
     def test_broken_url_with_trailing_bracket_does_not_raise(self):
         # Regression: 'http://www.elektrosysteme.de]' warf ValueError('Invalid IPv6 URL')
         # und stoppte den gesamten Lauf ab UID 10081 (26.05.–16.10.2026).

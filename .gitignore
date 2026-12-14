@@ -4,3 +4,5 @@ __pycache__/
 *.pyc
 fishcatcher.py.bak-*
 .uidvalidity
+.teams_watcher_last_uid
+.teams_watcher_uidvalidity

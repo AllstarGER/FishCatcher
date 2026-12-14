@@ -9,6 +9,7 @@ import os
 import sys
 import fcntl
 import logging
+import pwd
 import configparser
 import subprocess
 import shutil
@@ -1147,33 +1148,67 @@ def requires_claude_review(msg, body=None):
     )
 
 
-def parse_spamassassin_score(output):
-    """Extrahiert Score und Schwelle aus spamc oder spamassassin Ausgabe."""
-    match = re.search(r"(?<![\w.-])(-?\d+(?:\.\d+)?)/(-?\d+(?:\.\d+)?)(?![\w.-])", output)
-    if match:
-        return float(match.group(1)), float(match.group(2))
+def get_spamc_user(config):
+    configured = config.get("spamassassin", "user", fallback="").strip()
+    if configured:
+        return configured
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        try:
+            pwd.getpwnam("debian-spamd")
+            return "debian-spamd"
+        except KeyError:
+            return ""
+    return ""
 
-    match = re.search(
-        r"\bscore=(-?\d+(?:\.\d+)?)\s+required=(-?\d+(?:\.\d+)?)\b",
-        output,
-        re.IGNORECASE,
-    )
-    if match:
-        return float(match.group(1)), float(match.group(2))
 
-    match = re.search(
-        r"\((-?\d+(?:\.\d+)?)\s+points,\s+(-?\d+(?:\.\d+)?)\s+required\)",
-        output,
-        re.IGNORECASE,
+def parse_spamassassin_score(output, allow_bare_ratio=True):
+    """Extrahiert Score und Schwelle aus spamc oder spamassassin Ausgabe.
+
+    `spamassassin -t` gibt die komplette Rohmail vor dem Report aus. Ein
+    nacktes `score/threshold` darf daher nur akzeptiert werden, wenn die
+    gesamte Ausgabe genau diese eine Zeile ist (spamc -x -c) — niemals
+    aus beliebigen Mail-Headern oder HTML-Bodies (z.B. `office/2004/12/omml`).
+    """
+    text = str(output or "")
+    stripped = text.strip()
+    if not stripped:
+        return None
+
+    if allow_bare_ratio:
+        bare = re.fullmatch(r"(-?\d+(?:\.\d+)?)/(-?\d+(?:\.\d+)?)", stripped)
+        if bare:
+            return float(bare.group(1)), float(bare.group(2))
+
+    report_matches = list(
+        re.finditer(
+            r"(?:Content analysis details|Inhaltsanalyse im Detail):\s*"
+            r"\((-?\d+(?:\.\d+)?)\s+(?:points|Punkte),\s+(-?\d+(?:\.\d+)?)\s+(?:required|ben[^\s)]*tigt)\)",
+            text,
+            re.IGNORECASE,
+        )
     )
-    if match:
-        return float(match.group(1)), float(match.group(2))
+    if report_matches:
+        last = report_matches[-1]
+        return float(last.group(1)), float(last.group(2))
+
+    header_block = re.split(r"\r?\n\r?\n", text, maxsplit=1)[0]
+    unfolded_headers = re.sub(r"\r?\n[ \t]+", " ", header_block)
+    for line in unfolded_headers.splitlines():
+        if not line.lower().startswith("x-spam-status:"):
+            continue
+        match = re.search(
+            r"\bscore=(-?\d+(?:\.\d+)?)\s+required=(-?\d+(?:\.\d+)?)\b",
+            line,
+            re.IGNORECASE,
+        )
+        if match:
+            return float(match.group(1)), float(match.group(2))
 
     return None
 
 
-def build_spamassassin_result(output, truncated, scanner_name):
-    parsed = parse_spamassassin_score(output)
+def build_spamassassin_result(output, truncated, scanner_name, allow_bare_ratio=True):
+    parsed = parse_spamassassin_score(output, allow_bare_ratio=allow_bare_ratio)
     if not parsed:
         log.warning(f"{scanner_name} Antwort nicht parsebar: {output[:200]}")
         return None
@@ -1196,11 +1231,14 @@ def check_spamassassin_fallback(scan_bytes, truncated, timeout, config):
         return None
 
     try:
+        env = dict(os.environ)
+        env["LC_ALL"] = "C"
         result = subprocess.run(
             [spamassassin_bin, "-t"],
             input=scan_bytes,
             capture_output=True,
             timeout=timeout,
+            env=env,
         )
     except subprocess.TimeoutExpired:
         log.warning(f"SpamAssassin Fallback Timeout nach {timeout}s")
@@ -1215,7 +1253,7 @@ def check_spamassassin_fallback(scan_bytes, truncated, timeout, config):
         log.warning(f"spamassassin Fallback Fehler (exit {result.returncode}): {(stderr or output)[:200]}")
         return None
 
-    return build_spamassassin_result(output, truncated, "spamassassin")
+    return build_spamassassin_result(output, truncated, "spamassassin", allow_bare_ratio=False)
 
 
 def check_spamassassin(raw_email, config):
@@ -1230,6 +1268,9 @@ def check_spamassassin(raw_email, config):
     truncated = max_bytes > 0 and len(raw_email) > max_bytes
     spamc_max_size = max_bytes if max_bytes > 0 else len(scan_bytes)
     spamc_args = [spamc_bin, "-x", "-c"]
+    spamc_user = get_spamc_user(config)
+    if spamc_user:
+        spamc_args.extend(["-u", spamc_user])
     if spamc_max_size > 0:
         spamc_args.extend(["-s", str(min(spamc_max_size, 268435456))])
 
@@ -1248,7 +1289,7 @@ def check_spamassassin(raw_email, config):
         else:
             output = (result.stdout or b"").decode("utf-8", errors="replace").strip()
             if result.returncode in (0, 1):
-                spamc_result = build_spamassassin_result(output, truncated, "spamc")
+                spamc_result = build_spamassassin_result(output, truncated, "spamc", allow_bare_ratio=True)
                 if spamc_result:
                     return spamc_result
             else:
