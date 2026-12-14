@@ -144,6 +144,81 @@ class TeamsLinkWatcherTests(unittest.TestCase):
         self.assertEqual(tp_post.call_args_list[1].args[2], "/api/external/teams-link/resolve")
         self.assertEqual(tp_post.call_args_list[1].args[3]["ai_result"], ai_out)
 
+    def test_unknown_charset_in_email_body_does_not_raise_lookup_error(self):
+        from email.mime.text import MIMEText
+
+        msg = MIMEText(
+            "Hallo,\nTeams-Link: https://teams.microsoft.com/meet/987654321?p=AbCdEf1234",
+            "plain",
+            "utf-8",
+        )
+        msg["From"] = "Kunde <kunde@firma.de>"
+        msg["Subject"] = "ASA Termin 20.01.2027 10:00"
+        msg["Message-ID"] = "<unknown-charset-1@firma.de>"
+        msg.set_param("charset", "unknown-8bit")
+
+        payload = w.extract_teams_mail_payload(msg.as_bytes(), imap_uid=555)
+        self.assertIsNotNone(payload)
+        self.assertEqual(payload["teams_url"], "https://teams.microsoft.com/meet/987654321?p=AbCdEf1234")
+
+    def test_run_watcher_uses_timeout_sorts_uids_numerically_and_handles_vanished_uid(self):
+        import configparser
+        import tempfile
+
+        raw = build_ics_invite_email()
+        created = {}
+        fetched = []
+
+        class FakeIMAP:
+            def __init__(self, server, port, timeout=None):
+                created["timeout"] = timeout
+
+            def login(self, user, pw):
+                return "OK", []
+
+            def select(self, folder, readonly=False):
+                created["readonly"] = readonly
+                return "OK", [b"1"]
+
+            def response(self, code):
+                return code, [b"777"]
+
+            def uid(self, cmd, *args):
+                if cmd == "SEARCH":
+                    return "OK", [b"10000 9999"]
+                if cmd == "FETCH":
+                    fetched.append(args[0])
+                    if args[0] == b"9999":
+                        return "OK", [None]
+                    return "OK", [(b"1 (BODY[] {10})", raw), b")"]
+                return "OK", []
+
+            def logout(self):
+                return "BYE", []
+
+        cfg = configparser.RawConfigParser()
+        cfg["imap"] = {"server": "imap.test", "port": "993", "user": "u", "password": "p"}
+        cfg["teams_watcher"] = {"terminplaner_url": "http://127.0.0.1:3000", "terminplaner_api_key": "k"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = pathlib.Path(tmp) / ".last"
+            uidval_file = pathlib.Path(tmp) / ".uidval"
+            state_file.write_text("9998")
+            uidval_file.write_text("777")
+
+            with patch.object(w, "STATE_FILE", str(state_file)), \
+                 patch.object(w, "UIDVALIDITY_FILE", str(uidval_file)), \
+                 patch.object(w.imaplib, "IMAP4_SSL", FakeIMAP), \
+                 patch.object(w, "process_single_email", return_value={"status": "auto_linked"}) as proc_mock:
+                rc = w.run_watcher(cfg, dry_run=False)
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(created["timeout"], w.IMAP_TIMEOUT_SECONDS)
+            self.assertTrue(created["readonly"])
+            self.assertEqual(fetched, [b"9999", b"10000"])
+            proc_mock.assert_called_once()
+            self.assertEqual(state_file.read_text(), "10000")
+
 
 if __name__ == "__main__":
     unittest.main()

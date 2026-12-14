@@ -34,6 +34,7 @@ UIDVALIDITY_FILE = os.path.join(BASE_DIR, ".teams_watcher_uidvalidity")
 DEFAULT_TERMINPLANER_URL = "http://127.0.0.1:3000"
 DEFAULT_DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
 DEFAULT_DEEPSEEK_MODEL = "deepseek-chat"
+IMAP_TIMEOUT_SECONDS = 30
 BERLIN_TZ = ZoneInfo("Europe/Berlin")
 
 WINDOWS_TZ_MAP = {
@@ -385,6 +386,15 @@ def should_skip_message(msg):
     return False
 
 
+def safe_decode_bytes(payload, charset=None):
+    if not payload:
+        return ""
+    try:
+        return payload.decode(charset or "utf-8", errors="replace")
+    except (LookupError, TypeError):
+        return payload.decode("utf-8", errors="replace")
+
+
 def extract_teams_mail_payload(raw_email, imap_uid=None):
     """Extrahiert Teams-Link und Metadaten aus einer Rohmail. Gibt None zurück,
     wenn die Mail keinen Teams-Link enthält oder übersprungen werden soll."""
@@ -412,20 +422,20 @@ def extract_teams_mail_payload(raw_email, imap_uid=None):
             if ct == "text/calendar" or fn.endswith(".ics"):
                 payload = part.get_payload(decode=True)
                 if payload:
-                    ics_parts.append(payload.decode(part.get_content_charset() or "utf-8", errors="replace"))
+                    ics_parts.append(safe_decode_bytes(payload, part.get_content_charset()))
             elif ct == "text/plain":
                 payload = part.get_payload(decode=True)
                 if payload:
-                    plain_parts.append(payload.decode(part.get_content_charset() or "utf-8", errors="replace"))
+                    plain_parts.append(safe_decode_bytes(payload, part.get_content_charset()))
             elif ct == "text/html":
                 payload = part.get_payload(decode=True)
                 if payload:
-                    html_parts.append(payload.decode(part.get_content_charset() or "utf-8", errors="replace"))
+                    html_parts.append(safe_decode_bytes(payload, part.get_content_charset()))
     else:
         payload = msg.get_payload(decode=True)
         if payload:
             ct = (msg.get_content_type() or "").lower()
-            decoded = payload.decode(msg.get_content_charset() or "utf-8", errors="replace")
+            decoded = safe_decode_bytes(payload, msg.get_content_charset())
             if ct == "text/calendar":
                 ics_parts.append(decoded)
             elif ct == "text/html":
@@ -596,30 +606,48 @@ def ask_deepseek(mail_payload, candidates, api_key, api_url=DEFAULT_DEEPSEEK_URL
         return None
 
 
-def get_last_uid(state_file=STATE_FILE):
-    if not os.path.exists(state_file):
+def get_last_uid(state_file=None):
+    target = state_file or STATE_FILE
+    if not os.path.exists(target):
         return None
     try:
-        with open(state_file, "r", encoding="utf-8") as fh:
-            return int(fh.read().strip())
+        with open(target, "r", encoding="utf-8") as fh:
+            raw = fh.read().strip()
+            if not raw:
+                return None
+            val = int(raw)
+            return val if val >= 0 else None
     except (ValueError, OSError):
         return None
 
 
-def save_last_uid(uid, state_file=STATE_FILE):
-    with open(state_file, "w", encoding="utf-8") as fh:
-        fh.write(str(int(uid)))
+def save_last_uid(uid, state_file=None):
+    target = state_file or STATE_FILE
+    tmp_path = f"{target}.tmp.{os.getpid()}"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            fh.write(str(int(uid)))
+        os.replace(tmp_path, target)
+    except OSError:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
-def sync_uidvalidity(conn, last_uid, uidvalidity_file=UIDVALIDITY_FILE, state_file=STATE_FILE, dry_run=False):
+def sync_uidvalidity(conn, last_uid, uidvalidity_file=None, state_file=None, dry_run=False):
+    uidval_path = uidvalidity_file or UIDVALIDITY_FILE
+    state_path = state_file or STATE_FILE
     _, data = conn.response("UIDVALIDITY")
     current = (data[0] or b"").decode() if data and data[0] else ""
     if not current:
         return last_uid
     stored = ""
-    if os.path.exists(uidvalidity_file):
+    if os.path.exists(uidval_path):
         try:
-            with open(uidvalidity_file, "r", encoding="utf-8") as fh:
+            with open(uidval_path, "r", encoding="utf-8") as fh:
                 stored = fh.read().strip()
         except OSError:
             stored = ""
@@ -629,10 +657,10 @@ def sync_uidvalidity(conn, last_uid, uidvalidity_file=UIDVALIDITY_FILE, state_fi
         new_last = max((int(u) for u in uids), default=0)
         log.warning(f"UIDVALIDITY geändert ({stored} -> {current}); setze last_uid {last_uid} -> {new_last}")
         if not dry_run:
-            save_last_uid(new_last, state_file)
+            save_last_uid(new_last, state_path)
         last_uid = new_last
     if stored != current and not dry_run:
-        with open(uidvalidity_file, "w", encoding="utf-8") as fh:
+        with open(uidval_path, "w", encoding="utf-8") as fh:
             fh.write(current)
     return last_uid
 
@@ -717,17 +745,21 @@ def run_watcher(config, backfill_uids=None, dry_run=False):
         log.error("Terminplaner API_KEY nicht konfiguriert; breche Lauf ab")
         return 1
 
+    conn = None
     try:
-        conn = imaplib.IMAP4_SSL(server, port)
-        conn.login(user, password)
-    except imaplib.IMAP4.error as exc:
-        if "UNAVAILABLE" in str(exc).upper():
-            log.warning(f"IMAP vorübergehend nicht verfügbar (1blu): {exc}")
-            return 0
-        log.error(f"IMAP Login fehlgeschlagen: {exc}")
-        return 1
+        try:
+            conn = imaplib.IMAP4_SSL(server, port, timeout=IMAP_TIMEOUT_SECONDS)
+            conn.login(user, password)
+        except imaplib.IMAP4.error as exc:
+            if "UNAVAILABLE" in str(exc).upper():
+                log.warning(f"IMAP vorübergehend nicht verfügbar (1blu): {exc}")
+                return 0
+            log.error(f"IMAP Login fehlgeschlagen: {exc}")
+            return 1
+        except (OSError, TimeoutError) as exc:
+            log.error(f"IMAP Verbindung fehlgeschlagen: {exc}")
+            return 1
 
-    try:
         # Streng read-only: kann \Seen oder Mailbox-Zustand protokollarisch nicht verändern!
         typ, _ = conn.select(folder_inbox, readonly=True)
         if typ != "OK":
@@ -751,7 +783,7 @@ def run_watcher(config, backfill_uids=None, dry_run=False):
 
             status, data = conn.uid("SEARCH", None, f"UID {last_uid + 1}:*")
             raw_uids = data[0].split() if status == "OK" and data and data[0] else []
-            target_uids = [u for u in raw_uids if int(u) > last_uid]
+            target_uids = sorted((u for u in raw_uids if int(u) > last_uid), key=int)
             advance_state = not dry_run
 
         if not target_uids:
@@ -761,7 +793,15 @@ def run_watcher(config, backfill_uids=None, dry_run=False):
         for uid_bytes in target_uids:
             uid_int = int(uid_bytes)
             status, msg_data = conn.uid("FETCH", uid_bytes, "(BODY.PEEK[])")
-            if status != "OK" or not msg_data or not isinstance(msg_data[0], tuple):
+            if (
+                status != "OK"
+                or not msg_data
+                or not isinstance(msg_data[0], tuple)
+                or len(msg_data[0]) < 2
+                or not isinstance(msg_data[0][1], (bytes, bytearray))
+            ):
+                if advance_state:
+                    save_last_uid(uid_int)
                 continue
             raw_email = msg_data[0][1]
             try:
@@ -776,10 +816,11 @@ def run_watcher(config, backfill_uids=None, dry_run=False):
                 save_last_uid(uid_int)
         return 0
     finally:
-        try:
-            conn.logout()
-        except Exception:
-            pass
+        if conn is not None:
+            try:
+                conn.logout()
+            except Exception:
+                pass
 
 
 def main():
@@ -795,6 +836,7 @@ def main():
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
+        lock_fd.close()
         log.info("Vorheriger Lauf noch aktiv; überspringe")
         return 0
 

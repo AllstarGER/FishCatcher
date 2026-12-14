@@ -4,6 +4,7 @@
 import imaplib
 import email
 from email.header import decode_header
+import hashlib
 import re
 import os
 import sys
@@ -26,10 +27,14 @@ LOCK_FILE = "/tmp/fishcatcher.lock"
 LOG_FILE = "/var/log/fishcatcher.log"
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".last_uid")
 UIDVALIDITY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".uidvalidity")
+RESCUED_REGISTRY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".rescued_message_ids.json")
 DEFAULT_SPAM_FOLDER = "Spam"
 DEFAULT_SPAMASSASSIN_THRESHOLD = 8.0
 DEFAULT_SPAMASSASSIN_TIMEOUT = 20
 DEFAULT_SPAMASSASSIN_MAX_BYTES = 750000
+IMAP_TIMEOUT_SECONDS = 30
+IMAP_UNAVAILABLE_MARKER = "/var/tmp/fishcatcher.imap-unavailable"
+IMAP_UNAVAILABLE_ALERT_SECONDS = 30 * 60
 
 logging.basicConfig(
     filename=LOG_FILE,
@@ -65,7 +70,10 @@ URGENCY_KEYWORDS = [
 ]
 
 # --- Verdächtige Anhang-Typen ---
-SUSPICIOUS_EXTENSIONS = {".exe", ".scr", ".js", ".vbs", ".bat", ".cmd", ".pif", ".com", ".msi", ".ps1"}
+SUSPICIOUS_EXTENSIONS = {
+    ".exe", ".scr", ".js", ".vbs", ".bat", ".cmd", ".pif", ".com", ".msi", ".ps1",
+    ".hta", ".lnk", ".iso", ".img",
+}
 
 # --- URL-Shortener Domains ---
 URL_SHORTENERS = {"bit.ly", "tinyurl.com", "t.co", "goo.gl", "is.gd", "buff.ly", "ow.ly", "rebrand.ly", "cutt.ly"}
@@ -502,32 +510,50 @@ def compact_match_text(text):
     return re.sub(r"[^a-z0-9]+", "", ascii_match_text(text))
 
 
+def safe_decode_bytes(payload, charset=None):
+    """Dekodiert Bytes robust mit UTF-8-Fallback bei unbekanntem Charset."""
+    if not payload:
+        return ""
+    try:
+        return payload.decode(charset or "utf-8", errors="replace")
+    except (LookupError, TypeError):
+        return payload.decode("utf-8", errors="replace")
+
+
 def get_body(msg):
     """Extrahiert Plaintext und HTML, damit HTML-only Links sichtbar bleiben."""
-    body_plain = ""
-    body_html = ""
+    plain_parts = []
+    html_parts = []
     if msg.is_multipart():
         for part in msg.walk():
+            if part.get_content_maintype() == "multipart":
+                continue
+            disp = str(part.get("Content-Disposition") or "").lower()
+            if "attachment" in disp:
+                continue
             ct = part.get_content_type()
-            if ct == "text/plain" and not body_plain:
+            if ct == "text/plain":
                 payload = part.get_payload(decode=True)
                 if payload:
-                    charset = part.get_content_charset() or "utf-8"
-                    body_plain = payload.decode(charset, errors="replace")
-            elif ct == "text/html" and not body_html:
+                    text = safe_decode_bytes(payload, part.get_content_charset())
+                    if text.strip():
+                        plain_parts.append(text)
+            elif ct == "text/html":
                 payload = part.get_payload(decode=True)
                 if payload:
-                    charset = part.get_content_charset() or "utf-8"
-                    body_html = payload.decode(charset, errors="replace")
+                    text = safe_decode_bytes(payload, part.get_content_charset())
+                    if text.strip():
+                        html_parts.append(text)
     else:
         payload = msg.get_payload(decode=True)
         if payload:
-            charset = msg.get_content_charset() or "utf-8"
-            text = payload.decode(charset, errors="replace")
+            text = safe_decode_bytes(payload, msg.get_content_charset())
             if msg.get_content_type() == "text/html":
-                body_html = text
+                html_parts.append(text)
             else:
-                body_plain = text
+                plain_parts.append(text)
+    body_plain = "\n".join(plain_parts)
+    body_html = "\n".join(html_parts)
     if body_plain and body_html and body_html not in body_plain:
         return body_plain + "\n\n--- HTML ---\n" + body_html
     return body_plain or body_html
@@ -679,20 +705,13 @@ def extract_visible_link_domains(text):
 
 
 def is_safe_url(url):
-    """Prüft ob eine URL zu einer bekannten sicheren Domain gehört."""
-    try:
-        # Domain aus URL extrahieren
-        domain = re.search(r'https?://([^/:\s]+)', url, re.I)
-        if not domain:
-            return False
-        domain = domain.group(1).lower()
-        # Prüfe ob die Domain oder eine Parent-Domain in der Whitelist ist
-        for safe in SAFE_URL_DOMAINS:
-            if domain == safe or domain.endswith("." + safe):
-                return True
-    except Exception:
-        pass
-    return False
+    """Prüft ob eine URL zu einer bekannten sicheren Domain gehört.
+
+    Nutzt safe_urlparse().hostname statt einfacher Regex, damit Userinfo-Tricks
+    wie https://teams.microsoft.com:x@evil.xyz/login nicht fälschlich gewhitelistet werden.
+    """
+    domain = get_url_domain(url)
+    return domain_matches(domain, SAFE_URL_DOMAINS)
 
 
 def check_auth_results(msg):
@@ -727,14 +746,14 @@ def check_auth_results(msg):
 
 
 def check_from_reply_mismatch(msg):
-    """Prüft ob From-Domain und Reply-To-Domain unterschiedlich sind."""
-    from_addr = parseaddr(msg.get("From", ""))[1].lower()
-    reply_to = parseaddr(msg.get("Reply-To", ""))[1].lower()
+    """Prüft ob From-Domain und Reply-To-Domain unterschiedlich sind (Subdomains erlaubt)."""
+    from_addr = parseaddr(decode_mime_header(msg.get("From", "")))[1].lower()
+    reply_to = parseaddr(decode_mime_header(msg.get("Reply-To", "")))[1].lower()
     if not reply_to or not from_addr:
         return 0
-    from_domain = from_addr.split("@")[-1] if "@" in from_addr else ""
-    reply_domain = reply_to.split("@")[-1] if "@" in reply_to else ""
-    if from_domain and reply_domain and from_domain != reply_domain:
+    from_domain = normalize_domain(from_addr.split("@")[-1]) if "@" in from_addr else ""
+    reply_domain = normalize_domain(reply_to.split("@")[-1]) if "@" in reply_to else ""
+    if from_domain and reply_domain and not domains_equivalent_or_nested(from_domain, reply_domain):
         return 20
     return 0
 
@@ -751,16 +770,15 @@ def check_urls(body):
             # Bekannte sichere Domains überspringen; bei Rewrite-Links zählt das echte Ziel.
             if is_safe_url(effective_url):
                 continue
+            eff_domain = get_url_domain(effective_url)
             # IP-basierte URLs
-            if re.search(r'https?://\d+\.\d+\.\d+\.\d+', effective_url):
+            if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", eff_domain):
                 score += 10
-            # URL-Shortener
-            for shortener in URL_SHORTENERS:
-                if shortener in effective_url.lower():
-                    score += 5
-                    break
+            # URL-Shortener per exaktem Hostname-Match (nicht Substring wie 't.co' in 'chatgpt.com')
+            if eff_domain and domain_matches(eff_domain, URL_SHORTENERS):
+                score += 5
             # HTTP statt HTTPS bei Login/Banking-Keywords
-            if effective_url.startswith("http://") and re.search(r'login|bank|secure|account|paypal|verify', effective_url, re.I):
+            if effective_url.lower().startswith("http://") and re.search(r'login|bank|secure|account|paypal|verify', effective_url, re.I):
                 score += 10
     return min(score, 20)
 
@@ -824,7 +842,7 @@ def check_html_forms(body):
 
 
 def check_attachments(msg):
-    """Prüft auf verdächtige Anhänge."""
+    """Prüft auf verdächtige ausführbare/Skript-Anhänge (erzwingt Claude-Review)."""
     if not msg.is_multipart():
         return 0
     for part in msg.walk():
@@ -833,7 +851,7 @@ def check_attachments(msg):
             filename = decode_mime_header(filename).lower()
             ext = os.path.splitext(filename)[1]
             if ext in SUSPICIOUS_EXTENSIONS:
-                return 10
+                return 35
     return 0
 
 
@@ -903,11 +921,13 @@ def check_from_domain_spoofing(msg):
 
     for brand in brands:
         if brand in domain:
+            if domain_matches(domain, _get_legit_domains(brand)):
+                continue
             # Verdächtige TLD + Markenname = starkes Signal
             if tld in SUSPICIOUS_TLDS:
                 return 20
             # Bekannte Marke aber mit ungewöhnlicher Länder-TLD (telekomro.com → .com aber "ro" im Namen)
-            if tld in LEGIT_BUSINESS_TLDS and domain not in _get_legit_domains(brand):
+            if tld in LEGIT_BUSINESS_TLDS:
                 # Nur flaggen wenn die Domain wie ein Typo aussieht
                 if re.search(r'[0-9]|(.)\1{2,}', domain):  # Zahlen oder Zeichenwiederholungen
                     return 15
@@ -1145,6 +1165,7 @@ def requires_claude_review(msg, body=None):
         or has_brand_spoofing_signal(msg, body)
         or has_link_text_href_mismatch_signal(body)
         or has_encoding_trick_signal(msg)
+        or check_attachments(msg) >= 30
     )
 
 
@@ -1317,9 +1338,14 @@ def _get_legit_domains(brand):
         "paypal": {"paypal.com", "paypal.de"},
         "amazon": {"amazon.de", "amazon.com", "amazonaws.com"},
         "dhl": {"dhl.de", "dhl.com", "deutschepost.de"},
-        "microsoft": {"microsoft.com", "outlook.com", "hotmail.com"},
-        "google": {"google.com", "gmail.com"},
+        "sparkasse": {"sparkasse.de", "sparkasse-siegen.de", "s-web.de"},
+        "volksbank": {"volksbank.de", "vr.de", "vr-bank.de"},
+        "postbank": {"postbank.de"},
+        "microsoft": {"microsoft.com", "microsoft.de", "microsoft365.com", "office.com", "office365.com", "outlook.com", "hotmail.com"},
+        "google": {"google.com", "google.de", "gmail.com"},
         "apple": {"apple.com", "icloud.com"},
+        "netflix": {"netflix.com"},
+        "dkb": {"dkb.de"},
     }
     return mapping.get(brand, set())
 
@@ -1352,6 +1378,19 @@ def calculate_score(msg):
             total += points
 
     return min(total, 100), details
+
+
+def parse_claude_verdict(output):
+    """Parst PHISHING/SAFE aus der ersten nicht-leeren Zeile (auch bei Markdown-Formatierung)."""
+    for line in str(output or "").splitlines():
+        cleaned = re.sub(r"^[\s*_`#>\-]+", "", line).strip()
+        if not cleaned:
+            continue
+        match = re.match(r"^(PHISHING|SAFE)\b", cleaned, re.IGNORECASE)
+        if match:
+            return match.group(1).upper() == "PHISHING"
+        return None
+    return None
 
 
 def ask_claude(msg, config, details=None):
@@ -1400,10 +1439,9 @@ def ask_claude(msg, config, details=None):
             log.warning(f"Claude Fehler (exit {result.returncode}): {result.stderr[:200]}")
             return None
         log.info(f"Claude Antwort: {output[:200]}")
-        if output.upper().startswith("PHISHING"):
-            return True
-        if output.upper().startswith("SAFE"):
-            return False
+        verdict = parse_claude_verdict(output)
+        if verdict is not None:
+            return verdict
         log.warning(f"Claude Antwort nicht eindeutig: {output[:200]}")
         return None
     except subprocess.TimeoutExpired:
@@ -1415,23 +1453,34 @@ def ask_claude(msg, config, details=None):
 
 
 def get_last_uid():
-    """Liest die letzte verarbeitete UID aus der State-Datei."""
+    """Liest die letzte verarbeitete UID aus der State-Datei (None wenn fehlend/kaputt)."""
     if not os.path.exists(STATE_FILE):
-        return 0
+        return None
     try:
         with open(STATE_FILE, "r") as f:
-            return int(f.read().strip())
+            raw = f.read().strip()
+            if not raw:
+                return None
+            val = int(raw)
+            return val if val >= 0 else None
     except (ValueError, IOError):
-        return 0
+        return None
 
 
 def save_last_uid(uid):
-    """Speichert die letzte verarbeitete UID in die State-Datei."""
+    """Speichert die letzte verarbeitete UID atomar in die State-Datei."""
+    tmp_path = f"{STATE_FILE}.tmp.{os.getpid()}"
     try:
-        with open(STATE_FILE, "w") as f:
-            f.write(str(uid))
-    except IOError as e:
+        with open(tmp_path, "w") as f:
+            f.write(str(int(uid)))
+        os.replace(tmp_path, STATE_FILE)
+    except (IOError, OSError, ValueError) as e:
         log.warning(f"Konnte State-Datei nicht schreiben: {e}")
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
 
 
 def check_uidvalidity(conn, last_uid):
@@ -1462,31 +1511,130 @@ def check_uidvalidity(conn, last_uid):
     return last_uid
 
 
+def parse_imap_folder_name(list_entry):
+    """Extrahiert den exakten Ordnernamen aus einer IMAP-LIST-Zeile."""
+    if isinstance(list_entry, bytes):
+        text = list_entry.decode("utf-8", errors="replace").strip()
+    else:
+        text = str(list_entry or "").strip()
+    if not text:
+        return ""
+    # Format: (\Flags) "delimiter" "Folder Name" oder (\Flags) "/" FolderName
+    match = re.match(r'^\([^)]*\)\s+(?:"(?:\\.|[^"])*"|NIL|\S+)\s+(.*)$', text)
+    if not match:
+        return ""
+    name = match.group(1).strip()
+    if len(name) >= 2 and name[0] == '"' and name[-1] == '"':
+        name = name[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+    return name
+
+
+def quote_imap_mailbox(folder_name):
+    escaped = str(folder_name).replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
 def ensure_fish_folder(imap_conn, folder_name):
-    """Erstellt den Fish-Ordner falls nicht vorhanden."""
+    """Erstellt den Zielordner falls nicht vorhanden (exakter Namensvergleich)."""
     status, folders = imap_conn.list()
-    if status == "OK":
+    target_lower = str(folder_name).strip().lower()
+    if status == "OK" and folders:
         for f in folders:
-            if isinstance(f, bytes) and folder_name.encode() in f:
+            if parse_imap_folder_name(f).lower() == target_lower:
                 return
-    imap_conn.create(folder_name)
-    imap_conn.subscribe(folder_name)
+    quoted = quote_imap_mailbox(folder_name)
+    imap_conn.create(quoted)
+    imap_conn.subscribe(quoted)
     log.info(f"Ordner '{folder_name}' erstellt")
 
 
+def expunge_single_uid(imap_conn, uid):
+    """Expunged gezielt eine einzelne UID via UIDPLUS (falls unterstuetzt), sonst Fallback."""
+    uid_str = uid.decode() if isinstance(uid, bytes) else str(uid)
+    capabilities = {
+        (cap.decode() if isinstance(cap, bytes) else str(cap)).upper()
+        for cap in getattr(imap_conn, "capabilities", ())
+    }
+    if "UIDPLUS" in capabilities:
+        status, _ = imap_conn.uid("EXPUNGE", uid_str)
+        if status == "OK":
+            return True
+        log.warning(f"UID EXPUNGE fuer UID {uid_str} fehlgeschlagen ({status}), nutze Fallback-EXPUNGE")
+    status, _ = imap_conn.expunge()
+    return status == "OK"
+
+
 def move_to_folder(imap_conn, uid, folder_name):
-    """Verschiebt eine Mail in den angegebenen IMAP-Ordner."""
-    result = imap_conn.uid("COPY", uid, folder_name)
-    if result[0] == "OK":
-        imap_conn.uid("STORE", uid, "+FLAGS", "(\\Deleted)")
-        imap_conn.expunge()
-        return True
-    return False
+    """Verschiebt eine Mail sicher in den angegebenen IMAP-Ordner."""
+    quoted_folder = quote_imap_mailbox(folder_name)
+    result = imap_conn.uid("COPY", uid, quoted_folder)
+    if result[0] != "OK":
+        return False
+    store_status, _ = imap_conn.uid("STORE", uid, "+FLAGS.SILENT", "(\\Deleted)")
+    if store_status != "OK":
+        log.warning(f"Konnte UID {uid} nach COPY nicht als \\Deleted markieren ({store_status})")
+        return False
+    if not expunge_single_uid(imap_conn, uid):
+        log.warning(f"EXPUNGE nach Verschieben von UID {uid} nach {folder_name} fehlgeschlagen")
+        return False
+    return True
+
+
+def is_rescued_from_spam(msg, raw_email=b"", registry_path=None):
+    """Prüft, ob eine E-Mail vom Spam-Wächter bewusst in die INBOX gerettet wurde."""
+    path = registry_path or RESCUED_REGISTRY_FILE
+    if not os.path.exists(path):
+        return False
+    try:
+        from spam_watcher_common import is_rescued_message_entry
+        raw_sha256 = hashlib.sha256(raw_email).hexdigest() if raw_email else ""
+        return is_rescued_message_entry(
+            message_id=msg.get("Message-ID", ""),
+            raw_sha256=raw_sha256,
+            registry_path=path,
+        )
+    except Exception as exc:
+        log.warning(f"Prüfung auf Spam-Wächter-Whitelist fehlgeschlagen: {exc}")
+        return False
 
 
 def move_to_fish(imap_conn, uid, folder_fish):
     """Verschiebt eine Mail in den Fish-Ordner."""
     return move_to_folder(imap_conn, uid, folder_fish)
+
+
+def handle_imap_unavailable(error):
+    """Drosselt kurzzeitige 1blu-[UNAVAILABLE]-Sperren (< 30 Min) ohne Fehlalarm."""
+    now = time.time()
+    since = now
+    if os.path.exists(IMAP_UNAVAILABLE_MARKER):
+        try:
+            with open(IMAP_UNAVAILABLE_MARKER, "r") as f:
+                since = float(f.read().strip())
+        except (ValueError, OSError):
+            since = now
+    else:
+        try:
+            with open(IMAP_UNAVAILABLE_MARKER, "w") as f:
+                f.write(str(now))
+        except OSError:
+            pass
+    elapsed = now - since
+    log.warning(f"IMAP voruebergehend nicht verfuegbar (seit {int(elapsed)}s): {error}")
+    if elapsed >= IMAP_UNAVAILABLE_ALERT_SECONDS:
+        notify_failure(RuntimeError(f"IMAP seit {int(elapsed // 60)} Min nicht verfuegbar: {error}"))
+
+
+def clear_imap_unavailable():
+    try:
+        if os.path.exists(IMAP_UNAVAILABLE_MARKER):
+            os.unlink(IMAP_UNAVAILABLE_MARKER)
+    except OSError:
+        pass
+
+
+class TransientImapUnavailable(Exception):
+    """Signalisiert eine voruebergehende 1blu-Login-Sperre ohne harte Fehlermeldung."""
 
 
 def process_mailbox(config):
@@ -1503,129 +1651,166 @@ def process_mailbox(config):
     threshold_spam = config.getfloat("thresholds", "spamassassin_spam", fallback=DEFAULT_SPAMASSASSIN_THRESHOLD)
     spamassassin_enabled = is_spamassassin_configured(config)
 
-    conn = imaplib.IMAP4_SSL(server, port)
-    conn.login(user, password)
-    log.info(f"IMAP Login erfolgreich: {user}@{server}")
-
-    ensure_fish_folder(conn, folder_fish)
-    if spamassassin_enabled and folder_spam != folder_fish:
-        ensure_fish_folder(conn, folder_spam)
-    conn.select(folder_inbox)
-    last_uid = check_uidvalidity(conn, get_last_uid())
-    # Scan by UID, not by UNSEEN. BODY.PEEK below preserves unread flags for FreeScout,
-    # while already-read-but-new messages are still reviewed.
-    search_query = f"UID {last_uid+1}:*" if last_uid > 0 else "ALL"
-
-    status, data = conn.uid("SEARCH", None, search_query)
-    if status != "OK" or not data[0]:
-        log.info("Keine neuen Mails seit letztem Lauf")
-        conn.logout()
-        return
-
-    raw_uids = data[0].split()
-    uids = [uid for uid in raw_uids if int(uid) > last_uid]
-    if not uids:
-        log.info("Keine neuen Mails seit letztem Lauf")
-        conn.logout()
-        return
-
-    log.info(f"{len(uids)} neue Mail(s) gefunden")
-
-    moved_fish = 0
-    moved_spam = 0
-    for uid in uids:
-        # Read the full message without setting \Seen so FreeScout can still import it.
-        status, msg_data = conn.uid("FETCH", uid, "(BODY.PEEK[])")
-        if status != "OK":
-            continue
-
-        raw_email = msg_data[0][1]
-        msg = email.message_from_bytes(raw_email)
-        subject = decode_mime_header(msg.get("Subject", ""))
-        from_addr = msg.get("From", "")
+    conn = imaplib.IMAP4_SSL(server, port, timeout=IMAP_TIMEOUT_SECONDS)
+    try:
         try:
-            body = get_body(msg)
-            score, details = calculate_score(msg)
-        except Exception as e:
-            # Eine einzelne kaputte Mail darf den Lauf nicht stoppen: so blieb der
-            # Filter vom 26.05. bis 16.10.2026 an UID 10081 haengen (0 Mails geprueft).
-            log.error(f"Mail UID {uid.decode()} '{subject}' von {from_addr}: Scoring fehlgeschlagen, bleibt in INBOX: {e}", exc_info=True)
-            continue
-        spam_result = check_spamassassin(raw_email, config)
-        spam_detail = format_spamassassin_detail(spam_result)
-        detail_parts = details[:]
-        if spam_detail:
-            detail_parts.append(spam_detail)
-        detail_str = ", ".join(detail_parts) if detail_parts else "none"
-        log.info(f"Mail: '{subject}' von {from_addr} — Score: {score} ({detail_str})")
+            conn.login(user, password)
+        except imaplib.IMAP4.error as exc:
+            if "[UNAVAILABLE]" in str(exc).upper():
+                handle_imap_unavailable(exc)
+                raise TransientImapUnavailable(str(exc)) from exc
+            raise
 
-        needs_claude = requires_claude_review(msg, body)
-        is_spam = is_spamassassin_spam(spam_result, threshold_spam)
+        clear_imap_unavailable()
+        log.info(f"IMAP Login erfolgreich: {user}@{server}")
 
-        if needs_claude:
-            log.info("  → Marken-/Finanzsignal erkannt, frage Claude unabhängig vom Score...")
-            claude_result = ask_claude(msg, config, details)
-            if claude_result is True:
-                log.info(f"  → Claude: PHISHING, verschiebe nach {folder_fish}")
-                if move_to_fish(conn, uid, folder_fish):
-                    moved_fish += 1
-            elif claude_result is False:
-                if is_spam:
-                    log.info(f"  → Claude: SAFE, aber SpamAssassin {spam_result['score']:.1f} >= {threshold_spam:.1f}; verschiebe nach {folder_spam}")
-                    if move_to_folder(conn, uid, folder_spam):
-                        moved_spam += 1
-                else:
-                    log.info("  → Claude: SAFE, belasse in INBOX ohne Flags zu ändern")
-            else:
-                if score >= threshold_auto:
-                    log.warning(f"  → Claude ohne eindeutige Entscheidung, aber Score {score} >= {threshold_auto}; verschiebe nach {folder_fish}")
+        ensure_fish_folder(conn, folder_fish)
+        if spamassassin_enabled and folder_spam != folder_fish:
+            ensure_fish_folder(conn, folder_spam)
+        select_status, _ = conn.select(quote_imap_mailbox(folder_inbox))
+        if select_status != "OK":
+            raise RuntimeError(f"Konnte Ordner '{folder_inbox}' nicht oeffnen: {select_status}")
+
+        last_uid = check_uidvalidity(conn, get_last_uid())
+        if last_uid is None:
+            # Fehlende/leere .last_uid darf niemals alle ~12.000 Altmails durchscannen!
+            status, search = conn.uid("SEARCH", None, "ALL")
+            all_uids = search[0].split() if status == "OK" and search and search[0] else []
+            new_last = max((int(u) for u in all_uids), default=0)
+            save_last_uid(new_last)
+            log.warning(f".last_uid fehlte/ungueltig — initialisiere auf aktuelle max UID {new_last}, Backlog wird uebersprungen")
+            return
+
+        # Scan by UID, not by UNSEEN. BODY.PEEK below preserves unread flags for FreeScout,
+        # while already-read-but-new messages are still reviewed.
+        search_query = f"UID {last_uid+1}:*"
+        status, data = conn.uid("SEARCH", None, search_query)
+        if status != "OK" or not data or not data[0]:
+            log.info("Keine neuen Mails seit letztem Lauf")
+            return
+
+        raw_uids = data[0].split()
+        uids = sorted((uid for uid in raw_uids if int(uid) > last_uid), key=int)
+        if not uids:
+            log.info("Keine neuen Mails seit letztem Lauf")
+            return
+
+        log.info(f"{len(uids)} neue Mail(s) gefunden")
+
+        moved_fish = 0
+        moved_spam = 0
+        for uid in uids:
+            uid_int = int(uid)
+            # Read the full message without setting \Seen so FreeScout can still import it.
+            status, msg_data = conn.uid("FETCH", uid, "(BODY.PEEK[])")
+            if (
+                status != "OK"
+                or not msg_data
+                or not isinstance(msg_data[0], tuple)
+                or len(msg_data[0]) < 2
+                or not isinstance(msg_data[0][1], (bytes, bytearray))
+            ):
+                log.info(f"Mail UID {uid_int} nicht mehr abrufbar (evtl. parallel geloescht); ueberspringe")
+                save_last_uid(uid_int)
+                continue
+
+            raw_email = msg_data[0][1]
+            msg = email.message_from_bytes(raw_email)
+            subject = decode_mime_header(msg.get("Subject", ""))
+            from_addr = msg.get("From", "")
+            if is_rescued_from_spam(msg, raw_email):
+                log.info(
+                    f"Mail UID {uid_int} '{subject}' von {from_addr}: "
+                    "vom Spam-Wächter freigegeben, belasse in INBOX ungelesen fuer FreeScout"
+                )
+                save_last_uid(uid_int)
+                continue
+            try:
+                body = get_body(msg)
+                score, details = calculate_score(msg)
+            except Exception as e:
+                # Eine einzelne kaputte Mail darf den Lauf nicht stoppen: so blieb der
+                # Filter vom 26.05. bis 16.10.2026 an UID 10081 haengen (0 Mails geprueft).
+                log.error(f"Mail UID {uid_int} '{subject}' von {from_addr}: Scoring fehlgeschlagen, bleibt in INBOX: {e}", exc_info=True)
+                save_last_uid(uid_int)
+                continue
+
+            spam_result = check_spamassassin(raw_email, config)
+            spam_detail = format_spamassassin_detail(spam_result)
+            detail_parts = details[:]
+            if spam_detail:
+                detail_parts.append(spam_detail)
+            detail_str = ", ".join(detail_parts) if detail_parts else "none"
+            log.info(f"Mail: '{subject}' von {from_addr} — Score: {score} ({detail_str})")
+
+            needs_claude = requires_claude_review(msg, body)
+            is_spam = is_spamassassin_spam(spam_result, threshold_spam)
+
+            if needs_claude:
+                log.info("  → Marken-/Finanz-/Anhangssignal erkannt, frage Claude unabhängig vom Score...")
+                claude_result = ask_claude(msg, config, details)
+                if claude_result is True:
+                    log.info(f"  → Claude: PHISHING, verschiebe nach {folder_fish}")
                     if move_to_fish(conn, uid, folder_fish):
                         moved_fish += 1
-                elif is_spam:
-                    log.warning(f"  → Claude ohne eindeutige Entscheidung, aber SpamAssassin {spam_result['score']:.1f} >= {threshold_spam:.1f}; verschiebe nach {folder_spam}")
-                    if move_to_folder(conn, uid, folder_spam):
-                        moved_spam += 1
+                elif claude_result is False:
+                    if is_spam:
+                        log.info(f"  → Claude: SAFE, aber SpamAssassin {spam_result['score']:.1f} >= {threshold_spam:.1f}; verschiebe nach {folder_spam}")
+                        if move_to_folder(conn, uid, folder_spam):
+                            moved_spam += 1
+                    else:
+                        log.info("  → Claude: SAFE, belasse in INBOX ohne Flags zu ändern")
                 else:
-                    log.warning("  → Claude ohne eindeutige Entscheidung, belasse in INBOX ohne Flags zu ändern")
-        elif score >= threshold_auto:
-            log.info(f"  → PHISHING (Score {score} >= {threshold_auto}), verschiebe nach {folder_fish}")
-            if move_to_fish(conn, uid, folder_fish):
-                moved_fish += 1
-        elif score >= threshold_claude:
-            log.info(f"  → Score {score}, frage Claude...")
-            claude_result = ask_claude(msg, config, details)
-            if claude_result is True:
-                log.info(f"  → Claude: PHISHING, verschiebe nach {folder_fish}")
+                    if score >= threshold_auto:
+                        log.warning(f"  → Claude ohne eindeutige Entscheidung, aber Score {score} >= {threshold_auto}; verschiebe nach {folder_fish}")
+                        if move_to_fish(conn, uid, folder_fish):
+                            moved_fish += 1
+                    elif is_spam:
+                        log.warning(f"  → Claude ohne eindeutige Entscheidung, aber SpamAssassin {spam_result['score']:.1f} >= {threshold_spam:.1f}; verschiebe nach {folder_spam}")
+                        if move_to_folder(conn, uid, folder_spam):
+                            moved_spam += 1
+                    else:
+                        log.warning("  → Claude ohne eindeutige Entscheidung, belasse in INBOX ohne Flags zu ändern")
+            elif score >= threshold_auto:
+                log.info(f"  → PHISHING (Score {score} >= {threshold_auto}), verschiebe nach {folder_fish}")
                 if move_to_fish(conn, uid, folder_fish):
                     moved_fish += 1
-            elif claude_result is False:
-                if is_spam:
-                    log.info(f"  → Claude: SAFE, aber SpamAssassin {spam_result['score']:.1f} >= {threshold_spam:.1f}; verschiebe nach {folder_spam}")
-                    if move_to_folder(conn, uid, folder_spam):
-                        moved_spam += 1
+            elif score >= threshold_claude:
+                log.info(f"  → Score {score}, frage Claude...")
+                claude_result = ask_claude(msg, config, details)
+                if claude_result is True:
+                    log.info(f"  → Claude: PHISHING, verschiebe nach {folder_fish}")
+                    if move_to_fish(conn, uid, folder_fish):
+                        moved_fish += 1
+                elif claude_result is False:
+                    if is_spam:
+                        log.info(f"  → Claude: SAFE, aber SpamAssassin {spam_result['score']:.1f} >= {threshold_spam:.1f}; verschiebe nach {folder_spam}")
+                        if move_to_folder(conn, uid, folder_spam):
+                            moved_spam += 1
+                    else:
+                        log.info("  → Claude: SAFE, belasse in INBOX ungelesen fuer FreeScout")
                 else:
-                    log.info("  → Claude: SAFE, belasse in INBOX ungelesen fuer FreeScout")
+                    if is_spam:
+                        log.warning(f"  → Claude ohne eindeutige Entscheidung, aber SpamAssassin {spam_result['score']:.1f} >= {threshold_spam:.1f}; verschiebe nach {folder_spam}")
+                        if move_to_folder(conn, uid, folder_spam):
+                            moved_spam += 1
+                    else:
+                        log.warning("  → Claude ohne eindeutige Entscheidung, belasse in INBOX ohne Flags zu ändern")
+            elif is_spam:
+                log.info(f"  → SPAM (SpamAssassin {spam_result['score']:.1f} >= {threshold_spam:.1f}), verschiebe nach {folder_spam}")
+                if move_to_folder(conn, uid, folder_spam):
+                    moved_spam += 1
             else:
-                if is_spam:
-                    log.warning(f"  → Claude ohne eindeutige Entscheidung, aber SpamAssassin {spam_result['score']:.1f} >= {threshold_spam:.1f}; verschiebe nach {folder_spam}")
-                    if move_to_folder(conn, uid, folder_spam):
-                        moved_spam += 1
-                else:
-                    log.warning("  → Claude ohne eindeutige Entscheidung, belasse in INBOX ohne Flags zu ändern")
-        elif is_spam:
-            log.info(f"  → SPAM (SpamAssassin {spam_result['score']:.1f} >= {threshold_spam:.1f}), verschiebe nach {folder_spam}")
-            if move_to_folder(conn, uid, folder_spam):
-                moved_spam += 1
-        else:
-            log.info(f"  → SAFE (Score {score} < {threshold_claude}), belasse in INBOX ungelesen fuer FreeScout")
+                log.info(f"  → SAFE (Score {score} < {threshold_claude}), belasse in INBOX ungelesen fuer FreeScout")
 
-    log.info(f"Fertig. {moved_fish} Mail(s) nach {folder_fish}, {moved_spam} Mail(s) nach {folder_spam} verschoben")
+            save_last_uid(uid_int)
 
-    if uids:
-        max_uid = int(max(uids))
-        save_last_uid(max_uid)
-
-    conn.logout()
+        log.info(f"Fertig. {moved_fish} Mail(s) nach {folder_fish}, {moved_spam} Mail(s) nach {folder_spam} verschoben")
+    finally:
+        try:
+            conn.logout()
+        except Exception:
+            pass
 
 
 ALERT_MARKER = "/tmp/fishcatcher.alerted"
@@ -1658,22 +1843,28 @@ def main():
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
+        lock_fd.close()
         sys.exit(0)
 
+    exit_code = 0
     try:
         config = configparser.RawConfigParser()
         config.read(CONFIG_PATH)
         process_mailbox(config)
+    except TransientImapUnavailable:
+        # 1blu temporaer nicht erreichbar: Chain soll FreeScout ueberspringen, aber ohne Alert-Flut (<30 Min).
+        exit_code = 1
     except Exception as e:
         log.error(f"Fehler: {e}", exc_info=True)
         notify_failure(e)
+        exit_code = 1
     finally:
-        fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        lock_fd.close()
         try:
-            os.unlink(LOCK_FILE)
-        except OSError:
-            pass
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            lock_fd.close()
+    if exit_code:
+        sys.exit(exit_code)
 
 
 if __name__ == "__main__":

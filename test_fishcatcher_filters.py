@@ -406,5 +406,371 @@ class ImapUnavailableTests(unittest.TestCase):
             self.assertEqual(run_once(), "")  # no repeat while the outage lasts
 
 
+class FishcatcherHardeningTests(unittest.TestCase):
+    def test_is_safe_url_rejects_userinfo_spoof_and_allows_legit(self):
+        self.assertFalse(fc.is_safe_url("https://teams.microsoft.com:x@evil.xyz/login"))
+        self.assertFalse(fc.is_safe_url("https://microsoft.com@evil.xyz/phish"))
+        self.assertTrue(fc.is_safe_url("https://teams.microsoft.com/meet/123456"))
+        self.assertFalse(fc.is_safe_url("https://evil-microsoft.com/login"))
+
+    def test_check_urls_exact_shortener_and_ip_matching(self):
+        # Regression: 't.co' Substring traf frueher 'chatgpt.com'
+        self.assertEqual(fc.check_urls("Link: https://chatgpt.com/s/abc123"), 0)
+        self.assertEqual(fc.check_urls("Link: https://app.lexware.de/portal"), 0)
+        self.assertEqual(fc.check_urls("Kurzlink: https://t.co/xyz123"), 5)
+        self.assertEqual(fc.check_urls("Kurzlink: https://www.is.gd/xyz123"), 5)
+        self.assertEqual(fc.check_urls("IP: http://1.2.3.4/info"), 10)
+        self.assertEqual(fc.check_urls("IP Login: http://1.2.3.4/login"), 20)
+
+    def test_check_from_reply_mismatch_allows_subdomains_and_decodes_mime(self):
+        msg_sub = make_msg("Lexware <no-reply@app.lexware.de>", "Rechnung")
+        msg_sub["Reply-To"] = "Support <support@lexware.de>"
+        self.assertEqual(fc.check_from_reply_mismatch(msg_sub), 0)
+
+        msg_sub_rev = make_msg("Lexware <support@lexware.de>", "Rechnung")
+        msg_sub_rev["Reply-To"] = "no-reply@mail.lexware.de"
+        self.assertEqual(fc.check_from_reply_mismatch(msg_sub_rev), 0)
+
+        msg_diff = make_msg("=?UTF-8?Q?Kunde?= <info@firma.de>", "Frage")
+        msg_diff["Reply-To"] = "attacker@evil.example"
+        self.assertEqual(fc.check_from_reply_mismatch(msg_diff), 20)
+
+    def test_get_body_handles_unknown_charset_and_combines_parts_skipping_attachments(self):
+        from email.mime.multipart import MIMEMultipart
+        from email.mime.text import MIMEText
+
+        msg = MIMEMultipart()
+        msg["From"] = "sender@example.de"
+        msg["Subject"] = "Multipart"
+
+        p1 = MIMEText("Erster Absatz", "plain", "utf-8")
+        p1.set_param("charset", "unknown-8bit")
+        msg.attach(p1)
+
+        p2 = MIMEText("Zweiter Absatz mit https://evil.example/login", "plain", "utf-8")
+        msg.attach(p2)
+
+        p_html = MIMEText("<p>HTML Inhalt</p>", "html", "utf-8")
+        msg.attach(p_html)
+
+        p_att = MIMEText("Geheimer Anhang", "plain", "utf-8")
+        p_att.add_header("Content-Disposition", "attachment", filename="notes.txt")
+        msg.attach(p_att)
+
+        body = fc.get_body(msg)
+        self.assertIn("Erster Absatz", body)
+        self.assertIn("Zweiter Absatz", body)
+        self.assertIn("HTML Inhalt", body)
+        self.assertNotIn("Geheimer Anhang", body)
+
+    def test_suspicious_attachments_score_35_and_force_claude_review(self):
+        for filename in ("rechnung.exe", "dokument.lnk", "script.hta", "image.iso"):
+            msg = make_msg("Kunde <k@firma.de>", "Dokument", "Bitte ansehen.")
+            msg.add_attachment(b"dummy", maintype="application", subtype="octet-stream", filename=filename)
+            self.assertEqual(fc.check_attachments(msg), 35, filename)
+            self.assertTrue(fc.requires_claude_review(msg), filename)
+
+        safe_msg = make_msg("Kunde <k@firma.de>", "Dokument", "Bitte ansehen.")
+        safe_msg.add_attachment(b"%PDF-1.4", maintype="application", subtype="pdf", filename="befund.pdf")
+        self.assertEqual(fc.check_attachments(safe_msg), 0)
+        self.assertFalse(fc.requires_claude_review(safe_msg))
+
+    def test_from_domain_spoofing_allows_legit_subdomains_and_new_brands(self):
+        for sender in (
+            "info@mail.telekom.de",
+            "service@service.sparkasse-siegen.de",
+            "noreply@mail.dkb.de",
+            "account@login.microsoft365.com",
+            "info@mailer.netflix.com",
+            "service@mail.volksbank.de",
+            "info@service.postbank.de",
+        ):
+            self.assertEqual(fc.check_from_domain_spoofing(make_msg(sender, "Info", "Hallo")), 0, sender)
+
+        self.assertEqual(fc.check_from_domain_spoofing(make_msg("a@paypal123.com", "Info", "Hallo")), 15)
+        self.assertEqual(fc.check_from_domain_spoofing(make_msg("a@telekom.xyz", "Info", "Hallo")), 20)
+
+    def test_parse_claude_verdict_handles_markdown_and_blank_lines(self):
+        self.assertIs(fc.parse_claude_verdict("PHISHING — Eindeutig gefaelscht"), True)
+        self.assertIs(fc.parse_claude_verdict("\n\n**PHISHING** - Fake Login"), True)
+        self.assertIs(fc.parse_claude_verdict("> `SAFE` - Echte Kundenmail"), False)
+        self.assertIsNone(fc.parse_claude_verdict("Unklar, bitte manuell pruefen"))
+        self.assertIsNone(fc.parse_claude_verdict(""))
+
+    def test_parse_imap_folder_name_and_ensure_fish_folder_exact_match(self):
+        self.assertEqual(fc.parse_imap_folder_name(b'(\\HasNoChildren) "/" "MySpam"'), "MySpam")
+        self.assertEqual(fc.parse_imap_folder_name(b'(\\HasNoChildren) "/" Spam'), "Spam")
+
+        class FakeConn:
+            def __init__(self, entries):
+                self.entries = entries
+                self.created = []
+                self.subscribed = []
+
+            def list(self):
+                return "OK", self.entries
+
+            def create(self, name):
+                self.created.append(name)
+                return "OK", []
+
+            def subscribe(self, name):
+                self.subscribed.append(name)
+                return "OK", []
+
+        conn_missing = FakeConn([b'(\\HasNoChildren) "/" "MySpam"'])
+        fc.ensure_fish_folder(conn_missing, "Spam")
+        self.assertEqual(conn_missing.created, ['"Spam"'])
+        self.assertEqual(conn_missing.subscribed, ['"Spam"'])
+
+        conn_present = FakeConn([b'(\\HasNoChildren) "/" "Spam"'])
+        fc.ensure_fish_folder(conn_present, "Spam")
+        self.assertEqual(conn_present.created, [])
+
+    def test_move_to_folder_uses_uidplus_quotes_and_checks_store(self):
+        class FakeMoveConn:
+            def __init__(self, capabilities, store_status="OK"):
+                self.capabilities = capabilities
+                self.store_status = store_status
+                self.calls = []
+
+            def uid(self, cmd, *args):
+                self.calls.append(("uid", cmd) + args)
+                if cmd == "STORE":
+                    return self.store_status, []
+                return "OK", []
+
+            def expunge(self):
+                self.calls.append(("expunge",))
+                return "OK", []
+
+        c_uidplus = FakeMoveConn(("IMAP4REV1", "UIDPLUS"))
+        self.assertTrue(fc.move_to_folder(c_uidplus, b"42", "Fish Folder"))
+        self.assertEqual(
+            c_uidplus.calls,
+            [
+                ("uid", "COPY", b"42", '"Fish Folder"'),
+                ("uid", "STORE", b"42", "+FLAGS.SILENT", "(\\Deleted)"),
+                ("uid", "EXPUNGE", "42"),
+            ],
+        )
+
+        c_fallback = FakeMoveConn(("IMAP4REV1",))
+        self.assertTrue(fc.move_to_folder(c_fallback, b"42", "Spam"))
+        self.assertEqual(c_fallback.calls[-1], ("expunge",))
+
+        c_store_fail = FakeMoveConn(("IMAP4REV1", "UIDPLUS"), store_status="NO")
+        self.assertFalse(fc.move_to_folder(c_store_fail, b"42", "Spam"))
+        self.assertEqual(len(c_store_fail.calls), 2)
+
+
+class ProcessMailboxHardeningTests(unittest.TestCase):
+    def _make_config(self):
+        cfg = configparser.RawConfigParser()
+        cfg["imap"] = {
+            "server": "imap.example.test",
+            "port": "993",
+            "user": "info@example.test",
+            "password": "secret%value",
+            "folder_inbox": "INBOX",
+            "folder_fish": "Fish",
+            "folder_spam": "Spam",
+        }
+        cfg["thresholds"] = {"auto_fish": "70", "claude_check": "30", "spamassassin_spam": "8.0"}
+        cfg["spamassassin"] = {"enabled": "false"}
+        return cfg
+
+    def test_numeric_uid_ordering_vanished_fetch_and_timeout(self):
+        import tempfile
+
+        raw_safe = make_msg("Kunde <kunde@firma.de>", "Normale Frage", "Hallo, bitte Rueckruf.").as_bytes()
+        created_kwargs = {}
+        fetched_order = []
+
+        class FakeIMAP:
+            capabilities = ("IMAP4REV1", "UIDPLUS")
+
+            def __init__(self, server, port, timeout=None):
+                created_kwargs["server"] = server
+                created_kwargs["port"] = port
+                created_kwargs["timeout"] = timeout
+                self.logged_out = False
+
+            def login(self, user, pw):
+                return "OK", []
+
+            def list(self):
+                return "OK", [b'(\\HasNoChildren) "/" "Fish"', b'(\\HasNoChildren) "/" "Spam"']
+
+            def select(self, folder):
+                return "OK", [b"1"]
+
+            def response(self, code):
+                return code, [b"12345"]
+
+            def uid(self, cmd, *args):
+                if cmd == "SEARCH":
+                    # Bewusst unsortiert ueber die 4->5-stellige Grenze + geloeschte UID 9999
+                    return "OK", [b"10000 9999 9998"]
+                if cmd == "FETCH":
+                    uid = args[0]
+                    fetched_order.append(uid)
+                    if uid == b"9999":
+                        return "OK", [None]  # parallel geloescht
+                    return "OK", [(b"1 (BODY[] {10})", raw_safe), b")"]
+                return "OK", []
+
+            def logout(self):
+                self.logged_out = True
+                return "BYE", []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = pathlib.Path(tmp) / ".last_uid"
+            uidval_file = pathlib.Path(tmp) / ".uidvalidity"
+            unavail_file = pathlib.Path(tmp) / ".unavail"
+            state_file.write_text("9998")
+            uidval_file.write_text("12345")
+
+            with patch.object(fc, "STATE_FILE", str(state_file)), \
+                 patch.object(fc, "UIDVALIDITY_FILE", str(uidval_file)), \
+                 patch.object(fc, "IMAP_UNAVAILABLE_MARKER", str(unavail_file)), \
+                 patch.object(fc.imaplib, "IMAP4_SSL", FakeIMAP):
+                fc.process_mailbox(self._make_config())
+
+            self.assertEqual(created_kwargs["timeout"], fc.IMAP_TIMEOUT_SECONDS)
+            self.assertEqual(fetched_order, [b"9999", b"10000"])
+            self.assertEqual(state_file.read_text(), "10000")
+
+    def test_missing_last_uid_initializes_without_backlog_scan_and_zero_scans_uid_1(self):
+        import tempfile
+
+        raw_safe = make_msg("Kunde <kunde@firma.de>", "Erste Mail", "Hallo").as_bytes()
+
+        class FakeIMAP:
+            def __init__(self, all_uids, fetch_calls):
+                self.all_uids = all_uids
+                self.fetch_calls = fetch_calls
+
+            def __call__(self, server, port, timeout=None):
+                return self
+
+            def login(self, user, pw):
+                return "OK", []
+
+            def list(self):
+                return "OK", [b'(\\HasNoChildren) "/" "Fish"']
+
+            def select(self, folder):
+                return "OK", [b"1"]
+
+            def response(self, code):
+                return code, [b"999"]
+
+            def uid(self, cmd, *args):
+                if cmd == "SEARCH":
+                    return "OK", [self.all_uids]
+                if cmd == "FETCH":
+                    self.fetch_calls.append(args[0])
+                    return "OK", [(b"1 (BODY[] {10})", raw_safe), b")"]
+                return "OK", []
+
+            def logout(self):
+                return "BYE", []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = pathlib.Path(tmp) / ".last_uid"
+            uidval_file = pathlib.Path(tmp) / ".uidvalidity"
+            unavail_file = pathlib.Path(tmp) / ".unavail"
+
+            # 1) Fehlende .last_uid -> initialisiert auf 500 ohne FETCH
+            fetch_calls = []
+            with patch.object(fc, "STATE_FILE", str(state_file)), \
+                 patch.object(fc, "UIDVALIDITY_FILE", str(uidval_file)), \
+                 patch.object(fc, "IMAP_UNAVAILABLE_MARKER", str(unavail_file)), \
+                 patch.object(fc.imaplib, "IMAP4_SSL", FakeIMAP(b"1 2 500", fetch_calls)):
+                fc.process_mailbox(self._make_config())
+            self.assertEqual(fetch_calls, [])
+            self.assertEqual(state_file.read_text(), "500")
+
+            # 2) Leeres Postfach initialisiert ("0") -> erste echte Mail UID 1 wird gescannt
+            state_file.write_text("0")
+            fetch_calls2 = []
+            with patch.object(fc, "STATE_FILE", str(state_file)), \
+                 patch.object(fc, "UIDVALIDITY_FILE", str(uidval_file)), \
+                 patch.object(fc, "IMAP_UNAVAILABLE_MARKER", str(unavail_file)), \
+                 patch.object(fc.imaplib, "IMAP4_SSL", FakeIMAP(b"1", fetch_calls2)):
+                fc.process_mailbox(self._make_config())
+            self.assertEqual(fetch_calls2, [b"1"])
+            self.assertEqual(state_file.read_text(), "1")
+
+    def test_transient_imap_unavailable_throttles_alert_and_main_exits_1_keeping_lock(self):
+        import tempfile
+
+        class UnavailIMAP:
+            def __init__(self, server, port, timeout=None):
+                pass
+
+            def login(self, user, pw):
+                raise fc.imaplib.IMAP4.error("[UNAVAILABLE] Temporary login block")
+
+            def logout(self):
+                return "BYE", []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            unavail_file = pathlib.Path(tmp) / ".unavail"
+            lock_file = pathlib.Path(tmp) / "fishcatcher.lock"
+
+            with patch.object(fc, "IMAP_UNAVAILABLE_MARKER", str(unavail_file)), \
+                 patch.object(fc.imaplib, "IMAP4_SSL", UnavailIMAP), \
+                 patch.object(fc, "notify_failure") as notify_mock:
+                with self.assertRaises(fc.TransientImapUnavailable):
+                    fc.process_mailbox(self._make_config())
+                notify_mock.assert_not_called()
+                self.assertTrue(unavail_file.exists())
+
+                # 31 Minuten spaeter -> Alert wird ausgeloest
+                unavail_file.write_text(str(fc.time.time() - 31 * 60))
+                with self.assertRaises(fc.TransientImapUnavailable):
+                    fc.process_mailbox(self._make_config())
+                notify_mock.assert_called_once()
+
+            # main() liefert Exit-Code 1 und loescht die Lockdatei NICHT
+            with patch.object(fc, "LOCK_FILE", str(lock_file)), \
+                 patch.object(fc, "process_mailbox", side_effect=fc.TransientImapUnavailable("busy")), \
+                 patch.object(fc, "notify_failure") as notify_mock:
+                with self.assertRaises(SystemExit) as ctx:
+                    fc.main()
+                self.assertEqual(ctx.exception.code, 1)
+                notify_mock.assert_not_called()
+                self.assertTrue(lock_file.exists())
+
+
+class PortalAutoReplyCleanerHardeningTests(unittest.TestCase):
+    def test_parse_internaldate_and_imap_date_locale_independent(self):
+        from datetime import datetime
+
+        cleaner = load_cleaner()
+        dt_winter = cleaner.parse_internaldate('1 (INTERNALDATE "14-Dec-2026 08:09:01 +0100")')
+        self.assertIsNotNone(dt_winter)
+        self.assertEqual((dt_winter.year, dt_winter.month, dt_winter.day, dt_winter.hour, dt_winter.minute), (2026, 12, 14, 8, 9))
+
+        dt_may = cleaner.parse_internaldate('2 (INTERNALDATE "05-May-2026 10:15:00 +0200")')
+        self.assertIsNotNone(dt_may)
+        self.assertEqual((dt_may.year, dt_may.month, dt_may.day, dt_may.hour, dt_may.minute), (2026, 5, 5, 10, 15))
+
+        self.assertEqual(cleaner.imap_date(datetime(2026, 12, 14)), "14-Dec-2026")
+        self.assertEqual(cleaner.imap_date(datetime(2026, 3, 5)), "05-Mar-2026")
+
+    def test_subject_matches_requires_non_empty_invite_subject(self):
+        cleaner = load_cleaner()
+        self.assertFalse(cleaner.subject_matches("Automatische Antwort: Abwesend", ""))
+        self.assertFalse(cleaner.subject_matches("Automatische Antwort: Abwesend", "   "))
+        self.assertTrue(cleaner.subject_matches("Automatische Antwort: Einladung Vorsorge", "Einladung Vorsorge"))
+
+    def test_decode_mime_handles_unknown_charset(self):
+        cleaner = load_cleaner()
+        self.assertEqual(cleaner.decode_mime("=?unknown-8bit?Q?Test_Betreff?="), "Test Betreff")
+
+
 if __name__ == "__main__":
     unittest.main()

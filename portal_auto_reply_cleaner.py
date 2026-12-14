@@ -7,7 +7,7 @@ import sys
 import unicodedata
 from configparser import ConfigParser
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from email.header import decode_header
 from email.parser import BytesParser
 from email.policy import default
@@ -24,7 +24,12 @@ LOG_PATH = Path("/var/log/portal-auto-reply-cleaner.log")
 LOCK_PATH = Path("/tmp/portal-auto-reply-cleaner.lock")
 IMAP_DOWN_PATH = Path("/var/tmp/portal-auto-reply-cleaner.imap-unavailable")
 IMAP_DOWN_ALERT_AFTER = timedelta(minutes=30)
+IMAP_TIMEOUT_SECONDS = 30
 LOCAL_TZ = ZoneInfo("Europe/Berlin")
+IMAP_MONTHS = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
 
 
 @dataclass(frozen=True)
@@ -129,21 +134,42 @@ def decode_mime(value: str) -> str:
     decoded: list[str] = []
     for payload, charset in decode_header(value):
         if isinstance(payload, bytes):
-            decoded.append(payload.decode(charset or "utf-8", errors="replace"))
+            try:
+                decoded.append(payload.decode(charset or "utf-8", errors="replace"))
+            except (LookupError, TypeError):
+                decoded.append(payload.decode("utf-8", errors="replace"))
         else:
             decoded.append(payload)
     return "".join(decoded)
 
 
 def parse_internaldate(meta: str) -> datetime | None:
-    match = re.search(r'INTERNALDATE "([^"]+)"', meta)
+    match = re.search(
+        r'INTERNALDATE "(\d{1,2})-([A-Za-z]{3})-(\d{4}) (\d{2}):(\d{2}):(\d{2}) ([+-])(\d{2})(\d{2})"',
+        meta,
+    )
     if not match:
         return None
-    return datetime.strptime(match.group(1), "%d-%b-%Y %H:%M:%S %z").astimezone(LOCAL_TZ)
+    month = IMAP_MONTHS.get(match.group(2).lower())
+    if not month:
+        return None
+    sign = 1 if match.group(7) == "+" else -1
+    offset = timedelta(hours=int(match.group(8)), minutes=int(match.group(9))) * sign
+    tz = timezone(offset)
+    return datetime(
+        int(match.group(3)),
+        month,
+        int(match.group(1)),
+        int(match.group(4)),
+        int(match.group(5)),
+        int(match.group(6)),
+        tzinfo=tz,
+    ).astimezone(LOCAL_TZ)
 
 
 def imap_date(value: datetime) -> str:
-    return value.strftime("%d-%b-%Y")
+    month_names = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+    return f"{value.day:02d}-{month_names[value.month - 1]}-{value.year:04d}"
 
 
 def fetch_invites(conn, lookback_hours: int) -> list[InviteEvent]:
@@ -203,7 +229,7 @@ def subject_matches(mail_subject: str, invite_subject: str) -> bool:
     if not subject.startswith("automatische antwort"):
         return False
     expected = normalize_subject(invite_subject)
-    if expected and expected not in subject:
+    if not expected or expected not in subject:
         return False
     return True
 
@@ -269,7 +295,7 @@ def fetch_auto_reply_headers(mail, since: datetime, before: datetime) -> list[Ma
         status, fetched = mail.uid(
             "FETCH",
             uid,
-            "(FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (DATE FROM SUBJECT FROM MESSAGE-ID)])",
+            "(FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (DATE FROM SUBJECT MESSAGE-ID)])",
         )
         if status != "OK":
             logging.warning("FETCH failed for UID %s: %s", uid.decode(errors="replace"), status)
@@ -377,7 +403,7 @@ def run(args) -> int:
     window = timedelta(hours=args.window_hours)
 
     imap_cfg = load_imap_config(args.imap_config)
-    mail = imaplib.IMAP4_SSL(imap_cfg["server"], int(imap_cfg["port"]))
+    mail = imaplib.IMAP4_SSL(imap_cfg["server"], int(imap_cfg["port"]), timeout=IMAP_TIMEOUT_SECONDS)
     try:
         try:
             mail.login(imap_cfg["user"], imap_cfg["password"])
@@ -445,7 +471,10 @@ def run(args) -> int:
             mail.close()
         except Exception:
             pass
-        mail.logout()
+        try:
+            mail.logout()
+        except Exception:
+            pass
         lock_file.close()
 
     return 0
