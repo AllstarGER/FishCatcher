@@ -6,3 +6,6 @@ fishcatcher.py.bak-*
 .uidvalidity
 .teams_watcher_last_uid
 .teams_watcher_uidvalidity
+.rescued_message_ids.json
+.gmail_spam_watcher_state.json
+.freescout_spam_watcher_state.json
