@@ -21,7 +21,7 @@ import unicodedata
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, urlparse
 from email.utils import parseaddr
-from spam_watcher_common import safe_get_filename
+from spam_watcher_common import HTML_EXTENSIONS, extract_links, html_to_plain_text, is_html_part, safe_get_filename
 
 # --- Konfiguration ---
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.ini")
@@ -75,7 +75,7 @@ URGENCY_KEYWORDS = [
 SUSPICIOUS_EXTENSIONS = {
     ".exe", ".scr", ".js", ".vbs", ".bat", ".cmd", ".pif", ".com", ".msi", ".ps1",
     ".hta", ".lnk", ".iso", ".img",
-}
+} | HTML_EXTENSIONS
 
 # --- URL-Shortener Domains ---
 URL_SHORTENERS = {"bit.ly", "tinyurl.com", "t.co", "goo.gl", "is.gd", "buff.ly", "ow.ly", "rebrand.ly", "cutt.ly"}
@@ -534,9 +534,10 @@ def get_body(msg):
             if part.get_content_maintype() == "multipart":
                 continue
             disp = str(part.get("Content-Disposition") or "").lower()
-            if "attachment" in disp:
+            # HTML-Anhänge sind ein üblicher Phishing-Träger und zählen deshalb mit zum Inhalt
+            ct = "text/html" if is_html_part(part) else part.get_content_type()
+            if "attachment" in disp and ct != "text/html":
                 continue
-            ct = part.get_content_type()
             if ct == "text/plain":
                 payload = part.get_payload(decode=True)
                 if payload:
@@ -1398,6 +1399,20 @@ def parse_claude_verdict(output):
     return None
 
 
+def describe_html_attachments(msg):
+    """Namen, Linkziele und Text der HTML-Anhänge für den Claude-Prompt."""
+    out = []
+    for part in msg.walk():
+        filename = safe_get_filename(part)
+        if filename and is_html_part(part):
+            content = safe_decode_bytes(part.get_payload(decode=True) or b"", part.get_content_charset())
+            out.append(
+                f"{decode_mime_header(filename)[:120]}\nLinkziele: {', '.join(extract_links(content)) or 'keine'}\n"
+                f"Text: {html_to_plain_text(content)[:1000]}"
+            )
+    return "\n\n".join(out[:3])
+
+
 def ask_claude(msg, config, details=None):
     """Fragt Claude ob eine E-Mail Phishing ist."""
     claude_bin = config.get("claude", "binary", fallback="/root/.local/bin/claude")
@@ -1428,6 +1443,7 @@ def ask_claude(msg, config, details=None):
         f"Betreff: {subject}\n"
         f"Auth-Results: {auth_results[:300] if auth_results else '(nicht vorhanden)'}\n"
         f"Body:\n{body}\n\n"
+        f"HTML-Anhänge: {describe_html_attachments(msg) or 'keine'}\n\n"
         f"Antworte EXAKT in diesem Format (nichts anderes):\n"
         f"PHISHING — [kurze Begründung]\n"
         f"oder\n"

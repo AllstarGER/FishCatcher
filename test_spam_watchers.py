@@ -2,6 +2,7 @@
 """Unit-Tests für spam_watcher_common, freescout_spam_watcher, gmail_spam_watcher und FishCatcher-Whitelist."""
 
 from datetime import datetime, timezone
+import configparser
 import email
 import json
 import os
@@ -9,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -16,6 +18,18 @@ import fishcatcher
 import freescout_spam_watcher as fsw
 import gmail_spam_watcher as gsw
 import spam_watcher_common as common
+
+
+PHISHING_WITH_HARMLESS_TEXT = (
+    b"From: Sparkasse <info@evil.example>\r\nSubject: Termin\r\nMIME-Version: 1.0\r\n"
+    b"Message-ID: <p1@evil.example>\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n"
+    b"--b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nTermin zur Vorsorge\r\n"
+    b"--b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n"
+    b'<p>Ihre Sparkasse: Konto gesperrt</p><a href="https://evil.example/login?a=1&amp;b=2">https://www.sparkasse.de</a>\r\n'
+    b"--b\r\nContent-Type: application/octet-stream; name=r.html\r\n"
+    b"Content-Disposition: attachment; filename=r.html\r\n\r\n"
+    b'<form action="https://anhang.example/x"></form>\r\n--b--\r\n'
+)
 
 
 class FakeImap:
@@ -121,6 +135,50 @@ class SpamWatcherCommonTests(unittest.TestCase):
         self.assertIn("wir benötigen einen Termin", summary["body_excerpt"])
         self.assertNotIn("PDF-FAKE-SECRET", summary["body_excerpt"])
 
+    def test_extract_email_summary_exposes_html_part_and_link_targets(self):
+        summary = common.extract_email_summary(PHISHING_WITH_HARMLESS_TEXT)
+        self.assertIn("Termin zur Vorsorge", summary["body_excerpt"])
+        self.assertIn("Sparkasse", summary["html_excerpt"])
+        self.assertEqual(summary["links"], ["https://evil.example/login?a=1&b=2", "https://anhang.example/x"])
+
+    def test_links_are_limited_per_host_so_padding_cannot_hide_a_target(self):
+        padding = "".join(f'<a href="https://ok.example/{i}">x</a>' for i in range(200))
+        links = common.extract_links(padding + '<a href="https://evil.example/login">x</a>')
+        self.assertEqual(links, ["https://ok.example/0", "https://evil.example/login"])
+
+    def test_phishing_signals_block_rescue_but_plain_mail_passes(self):
+        self.assertTrue(common.has_phishing_signals(PHISHING_WITH_HARMLESS_TEXT))
+        self.assertFalse(common.has_phishing_signals(
+            b"From: Kunde <k@firma.de>\r\nSubject: Termin\r\n\r\nWir brauchen einen Termin.\r\n"))
+
+    def test_phishing_signal_check_fails_safe(self):
+        with mock.patch.object(fishcatcher, "calculate_score", side_effect=RuntimeError("kaputt")):
+            self.assertTrue(common.has_phishing_signals(b"Subject: x\r\n\r\ny"))
+
+    def test_outage_is_reported_on_third_failed_run_and_daily_after(self):
+        state = {}
+        failed = {"checked": 0, "errors": 2}
+        idle = {"checked": 0, "errors": 0}
+        self.assertFalse(common.classifier_outage(state, failed))
+        self.assertFalse(common.classifier_outage(state, idle))
+        self.assertFalse(common.classifier_outage(state, failed))
+        self.assertTrue(common.classifier_outage(state, failed))
+        self.assertEqual([common.classifier_outage(state, failed) for _ in range(24)], [False] * 23 + [True])
+        self.assertFalse(common.classifier_outage(state, {"checked": 1, "errors": 1}))
+        self.assertEqual(state["failed_runs"], 0)
+
+    def test_review_items_are_reported_but_rescued_ones_are_not(self):
+        item = {"source": "1blu/Fish", "from": "Max <max@example.de>", "subject": "Termin", "reason": "unsicher"}
+        with mock.patch.object(common, "send_telegram_notification", return_value=True) as send:
+            common.notify_review_items("freescout-spam-watcher", "FreeScout-Spam-Wächter", [])
+            send.assert_not_called()
+            common.notify_review_items("freescout-spam-watcher", "FreeScout-Spam-Wächter", [item])
+        title, text = send.call_args[0][:2]
+        self.assertIn("1", title)
+        self.assertIn("Termin", text)
+        self.assertIn("1blu/Fish", text)
+        self.assertIn("&lt;max@example.de&gt;", text)  # Telegram rendert HTML: Fremdtext nie roh
+
     def test_rescued_registry_prevents_fishcatcher_re_quarantine(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             reg = os.path.join(tmpdir, ".rescued.json")
@@ -209,19 +267,47 @@ class GmailSafetyGuardTests(unittest.TestCase):
 
 
 class FreeScoutWatcherTests(unittest.TestCase):
-    def test_fish_folder_requires_high_confidence_for_auto_rescue(self):
-        self.assertEqual(
-            fsw.should_auto_rescue("Fish", {"action": "rescue", "confidence": "medium"}),
-            "review",
-        )
-        self.assertEqual(
-            fsw.should_auto_rescue("Fish", {"action": "rescue", "confidence": "high"}),
-            "rescue",
-        )
+    def test_fish_folder_is_never_rescued_automatically(self):
+        for confidence in ("low", "medium", "high"):
+            self.assertEqual(
+                fsw.should_auto_rescue("Fish", {"action": "rescue", "confidence": confidence}),
+                "review",
+            )
         self.assertEqual(
             fsw.should_auto_rescue("Spam", {"action": "rescue", "confidence": "medium"}),
             "rescue",
         )
+
+    def _scan_imap(self, raw, folder, confidence="high"):
+        fake = FakeImap(
+            list_lines=[f'(\\HasNoChildren) "/" "{name}"'.encode() for name in ("INBOX", "Spam", "Fish")],
+            capabilities=("UIDPLUS",), search_uids={folder: [b"7"]}, messages={(folder, b"7"): raw},
+        )
+        config = configparser.ConfigParser()
+        config.read_dict({"imap": {"server": "x", "port": "993", "user": "u", "password": "p"}})
+        payloads = []
+
+        def classifier(payload, *_args, **_kwargs):
+            payloads.append(payload)
+            return {"action": "rescue", "confidence": confidence, "category": "other", "reason": "wirkt echt"}
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(fsw.imaplib, "IMAP4_SSL", return_value=fake):
+            res = fsw.scan_1blu_imap(config, "k", {}, classifier_fn=classifier,
+                                     registry_path=os.path.join(tmp, "r.json"))
+        return res, payloads, fake
+
+    def test_spam_mail_with_phishing_signals_goes_to_review_instead_of_inbox(self):
+        res, payloads, fake = self._scan_imap(PHISHING_WITH_HARMLESS_TEXT, "Spam")
+        self.assertEqual((len(res["rescued"]), len(res["review"])), (0, 1))
+        self.assertIn("https://evil.example/login?a=1&b=2", payloads[0]["links"])
+        self.assertIn("Sparkasse", payloads[0]["html_excerpt"])
+        self.assertFalse([c for c in fake.calls if "COPY" in c])
+
+    def test_harmless_spam_mail_is_still_rescued(self):
+        raw = b"From: Kunde <k@firma.de>\r\nSubject: Termin\r\nMessage-ID: <a@firma.de>\r\n\r\nBitte um Termin.\r\n"
+        res, _, _ = self._scan_imap(raw, "Spam", confidence="medium")
+        self.assertEqual((len(res["rescued"]), len(res["review"])), (1, 0))
 
     def test_extract_marked_json_ignores_surrounding_noise(self):
         raw = "Error, do this: mount -t proc\n===FREESCOUT_JSON_START===\n{\"ok\": true, \"conversations\": []}\n===FREESCOUT_JSON_END===\ntrailing"

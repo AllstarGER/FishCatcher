@@ -2,6 +2,7 @@
 """Gemeinsame Hilfsfunktionen für KI-Spam-Wächter (Gmail & FreeScout)."""
 
 from datetime import datetime, timedelta, timezone
+import configparser
 import email
 from email.errors import HeaderParseError
 from email.header import decode_header
@@ -16,11 +17,15 @@ import subprocess
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 DEFAULT_DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
 DEFAULT_DEEPSEEK_MODEL = "deepseek-chat"
 DEFAULT_MAX_BODY_CHARS = 2500
+MAX_LINK_HOSTS = 40
+HTML_EXTENSIONS = {".html", ".htm", ".shtml", ".xhtml", ".svg"}
+HTML_CONTENT_TYPES = {"text/html", "application/xhtml+xml", "image/svg+xml"}
 RESCUED_REGISTRY_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
     ".rescued_message_ids.json",
@@ -37,6 +42,7 @@ IMAP_MONTHS = (
 SCRIPT_STYLE_RE = re.compile(r"<(script|style)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
 BLOCK_TAG_RE = re.compile(r"</?(?:p|div|br|tr|li|h[1-6]|blockquote)\b[^>]*>", re.IGNORECASE)
 TAG_RE = re.compile(r"<[^>]+>")
+LINK_TARGET_RE = re.compile(r"""\b(?:href|action)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE)
 WHITESPACE_RE = re.compile(r"[ \t\r\f\v]+")
 MULTI_NL_RE = re.compile(r"\n{3,}")
 IMAP_LIST_RE = re.compile(r'^\((?P<flags>[^)]*)\)\s+(?P<delim>"(?:\\.|[^"])*"|NIL)\s+(?P<name>.+)$')
@@ -98,6 +104,43 @@ def safe_get_filename(part):
         return value[2] if isinstance(value, tuple) else value
 
 
+def is_html_part(part):
+    """HTML-Inhalt an Typ oder Dateiendung erkennen (Phishing kommt oft als octet-stream mit .html)."""
+    if (part.get_content_type() or "").lower() in HTML_CONTENT_TYPES:
+        return True
+    filename = decode_mime_header(safe_get_filename(part) or "").lower()
+    return os.path.splitext(filename)[1] in HTML_EXTENSIONS
+
+
+def extract_links(html_body):
+    """Link- und Formularziele aus HTML, ein Beispiel je Host, damit Füll-Links kein Ziel verdrängen."""
+    by_host = {}
+    for match in LINK_TARGET_RE.finditer(html_body or ""):
+        url = html.unescape(next(g for g in match.groups() if g is not None)).strip()
+        try:
+            host = urllib.parse.urlsplit(url).netloc.lower()
+        except ValueError:
+            host = url[:100]
+        if host:
+            by_host.setdefault(host, url[:200])
+    return list(by_host.values())[:MAX_LINK_HOSTS]
+
+
+def has_phishing_signals(raw_email):
+    """Harte Sperre vor jeder Rettung: gleiche Regeln wie FishCatcher. Im Fehlerfall gesperrt."""
+    try:
+        import fishcatcher  # erst hier: fishcatcher importiert selbst aus diesem Modul
+
+        config = configparser.ConfigParser()
+        config.read(fishcatcher.CONFIG_PATH)
+        msg = email.message_from_bytes(bytes(raw_email))
+        score, _ = fishcatcher.calculate_score(msg)
+        return score >= config.getint("thresholds", "claude_check", fallback=30) or fishcatcher.requires_claude_review(msg)
+    except Exception as exc:
+        logging.getLogger("spam_watcher_common").warning(f"Phishing-Prüfung vor Rettung fehlgeschlagen: {exc}")
+        return True
+
+
 def _decode_part_payload(part):
     payload = part.get_payload(decode=True)
     if payload is None:
@@ -140,6 +183,7 @@ def extract_email_summary(raw_email, max_body_chars=DEFAULT_MAX_BODY_CHARS):
 
     plain_chunks = []
     html_chunks = []
+    html_attachment_chunks = []
     attachments = []
 
     if msg.is_multipart():
@@ -150,6 +194,10 @@ def extract_email_summary(raw_email, max_body_chars=DEFAULT_MAX_BODY_CHARS):
             filename = safe_get_filename(part)
             if filename:
                 attachments.append(decode_mime_header(filename)[:120])
+            if "attachment" in disposition or filename:
+                if is_html_part(part):
+                    html_attachment_chunks.append(_decode_part_payload(part))
+                    continue
             if "attachment" in disposition:
                 continue
             ctype = (part.get_content_type() or "").lower()
@@ -173,6 +221,9 @@ def extract_email_summary(raw_email, max_body_chars=DEFAULT_MAX_BODY_CHARS):
     else:
         body_text = ""
 
+    # HTML-Teil nur gesondert ausweisen, wenn er nicht schon der Textauszug ist
+    html_text = html_to_plain_text("\n".join((html_chunks if plain_chunks else []) + html_attachment_chunks))
+
     return {
         "message_id": message_id,
         "raw_sha256": hashlib.sha256(raw_bytes).hexdigest(),
@@ -187,6 +238,8 @@ def extract_email_summary(raw_email, max_body_chars=DEFAULT_MAX_BODY_CHARS):
         "spam_status": spam_status,
         "attachments": attachments[:10],
         "body_excerpt": body_text[:max_body_chars],
+        "html_excerpt": html_text[:max_body_chars],
+        "links": extract_links("\n".join(html_chunks + html_attachment_chunks)),
     }
 
 
@@ -523,6 +576,29 @@ def send_telegram_notification(title, message, source="spam-watcher", logger=Non
         if logger:
             logger.warning(f"Telegram-Meldung Exception: {exc}")
         return False
+
+
+def notify_review_items(source, label, items, logger=None):
+    """Meldet nur unsichere Fälle; Rettungen bleiben bewusst still (nur Log)."""
+    if not items:
+        return
+    lines = [f"- [{i.get('source', 'Gmail')}] {i['from']} — {i['subject']} ({i['reason']})" for i in items]
+    send_telegram_notification(
+        f"{label}: {len(items)} Mail(s) bitte prüfen",
+        "Liegt noch im Spam-/Fish-Ordner, könnte aber echt sein:\n" + html.escape("\n".join(lines)),
+        source=source,
+        logger=logger,
+    )
+
+
+def classifier_outage(state, result):
+    """True beim 3. Lauf in Folge ohne eine einzige erfolgreiche Prüfung, danach alle 24 Läufe (stündlicher Cron)."""
+    if result.get("checked"):
+        state["failed_runs"] = 0
+    elif result.get("errors"):
+        state["failed_runs"] = int(state.get("failed_runs") or 0) + 1
+        return state["failed_runs"] % 24 == 3
+    return False
 
 
 def notify_watcher_error(source, title, detail, logger=None):
