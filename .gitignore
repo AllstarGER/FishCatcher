@@ -9,3 +9,4 @@ fishcatcher.py.bak-*
 .rescued_message_ids.json
 .gmail_spam_watcher_state.json
 .freescout_spam_watcher_state.json
+.teams_watcher_failures.json

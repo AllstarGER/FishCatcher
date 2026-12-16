@@ -1,9 +1,13 @@
+import configparser
 import email
 import importlib.util
+import io
 import json
 import logging
 import pathlib
+import tempfile
 import unittest
+import urllib.error
 from email.message import EmailMessage
 from unittest.mock import patch
 
@@ -218,6 +222,105 @@ class TeamsLinkWatcherTests(unittest.TestCase):
             self.assertEqual(fetched, [b"9999", b"10000"])
             proc_mock.assert_called_once()
             self.assertEqual(state_file.read_text(), "10000")
+
+    def test_urls_the_terminplaner_would_parse_differently_are_not_teams_links(self):
+        for url in (
+            "https://evil.example\\@teams.microsoft.com/l/meetup-join/19%3ameeting_abcdefgh",
+            "https://teams.microsoft.com:x/meet/123456789?p=Secret123",
+            "https://user@teams.microsoft.com/meet/123456789?p=Secret123",
+            "https://teams.microsoft.com/meet/123456789?p=Secret 123",
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(w.teams_url_priority(url), 0)
+
+    def test_line_breaks_inside_a_link_are_removed(self):
+        self.assertEqual(
+            w.extract_best_teams_url(['<a href="https://teams.microsoft.com/meet/123456789?p=Sec\r\n ret123">x</a>'.replace("\n ", "\n")]),
+            "https://teams.microsoft.com/meet/123456789?p=Secret123",
+        )
+
+
+def http_error(code):
+    return urllib.error.HTTPError("http://127.0.0.1:3000/x", code, "Fehler", None, io.BytesIO(b'{"error":"nein"}'))
+
+
+class TerminplanerFailureTests(unittest.TestCase):
+    """Eine Mail darf den Wächter nie dauerhaft anhalten, ein echter Ausfall darf keine Mail kosten."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = pathlib.Path(tmp.name) / "last"
+        self.state.write_text("100")
+        uidval = pathlib.Path(tmp.name) / "uidval"
+        uidval.write_text("777")
+
+        class FakeIMAP:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def login(self, *args, **kwargs):
+                return "OK", []
+
+            select = logout = login
+
+            def response(self, code):
+                return code, [b"777"]
+
+            def uid(self, cmd, *args):
+                if cmd == "SEARCH":
+                    return "OK", [b"101 102"]
+                return "OK", [(b"1 (BODY[] {10})", b"raw"), b")"]
+
+        for name, value in (
+            ("STATE_FILE", str(self.state)), ("UIDVALIDITY_FILE", str(uidval)),
+            ("FAILURES_FILE", str(pathlib.Path(tmp.name) / "failures.json")),
+        ):
+            patch.object(w, name, value).start()
+        patch.object(w.imaplib, "IMAP4_SSL", FakeIMAP).start()
+        self.alarm = patch.object(w, "notify_watcher_error").start()
+        self.hint = patch.object(w, "send_telegram_notification").start()
+        self.addCleanup(patch.stopall)
+        self.cfg = configparser.RawConfigParser()
+        self.cfg["imap"] = {"server": "imap.test", "port": "993", "user": "u", "password": "p"}
+        self.cfg["teams_watcher"] = {"terminplaner_api_key": "k"}
+
+    def run_with(self, *effects):
+        with patch.object(w, "process_single_email", side_effect=list(effects)) as proc:
+            rc = w.run_watcher(self.cfg)
+        return rc, proc.call_count, self.state.read_text()
+
+    def test_rejected_mail_is_reported_and_skipped(self):
+        self.assertEqual(self.run_with(http_error(400), {"status": "auto_linked"}), (0, 2, "102"))
+        self.hint.assert_called_once()
+        self.assertIn("101", self.hint.call_args[0][1])
+
+    def test_outage_and_wrong_key_keep_the_mail_and_alarm_after_an_hour(self):
+        for error in (http_error(401), http_error(503), urllib.error.URLError("refused"), TimeoutError()):
+            with self.subTest(error=error):
+                self.alarm.reset_mock()
+                pathlib.Path(w.FAILURES_FILE).unlink(missing_ok=True)
+                for _ in range(11):
+                    self.assertEqual(self.run_with(error), (1, 1, "100"))
+                self.alarm.assert_not_called()
+                for _ in range(20):
+                    self.assertEqual(self.run_with(error), (1, 1, "100"))
+                self.alarm.assert_called_once()
+
+    def test_mail_that_always_breaks_the_terminplaner_is_skipped_after_an_hour(self):
+        for _ in range(11):
+            self.assertEqual(self.run_with(http_error(500)), (1, 1, "100"))
+        self.assertEqual(self.run_with(http_error(500), {"status": "auto_linked"}), (0, 2, "102"))
+        self.alarm.assert_called_once()
+        self.assertIn("--uid 101", self.alarm.call_args[0][2])
+
+    def test_success_resets_the_failure_count(self):
+        for _ in range(11):
+            self.run_with(http_error(500))
+        self.assertEqual(self.run_with({"status": "x"}, {"status": "x"}), (0, 2, "102"))
+        self.state.write_text("100")
+        self.assertEqual(self.run_with(http_error(500)), (1, 1, "100"))
+        self.alarm.assert_not_called()
 
 
 if __name__ == "__main__":

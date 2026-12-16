@@ -24,7 +24,13 @@ from datetime import datetime, timezone
 from email.errors import HeaderParseError
 from email.header import decode_header
 from email.utils import parseaddr
-from spam_watcher_common import safe_get_filename
+from spam_watcher_common import (
+    load_json_state,
+    notify_watcher_error,
+    safe_get_filename,
+    save_json_state,
+    send_telegram_notification,
+)
 from zoneinfo import ZoneInfo
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -33,6 +39,9 @@ LOCK_FILE = "/tmp/teams-link-watcher.lock"
 LOG_FILE = "/var/log/teams-link-watcher.log"
 STATE_FILE = os.path.join(BASE_DIR, ".teams_watcher_last_uid")
 UIDVALIDITY_FILE = os.path.join(BASE_DIR, ".teams_watcher_uidvalidity")
+FAILURES_FILE = os.path.join(BASE_DIR, ".teams_watcher_failures.json")
+FAILED_RUNS_BEFORE_ALARM = 12  # Cron alle 5 min = 1 Stunde
+FAILED_RUNS_PER_DAY = 288
 DEFAULT_TERMINPLANER_URL = "http://127.0.0.1:3000"
 DEFAULT_DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
 DEFAULT_DEEPSEEK_MODEL = "deepseek-chat"
@@ -101,7 +110,8 @@ def decode_mime_header(value):
 
 
 def strip_url_tail(raw_url):
-    url = html.unescape(str(raw_url or "")).strip().strip("<>\"'")
+    # Umbrüche im Link entfernen wie ein Browser, sonst landen sie in den Terminnotizen
+    url = re.sub(r"[\t\r\n]+", "", html.unescape(str(raw_url or ""))).strip().strip("<>\"'")
     while url and url[-1] in ")]>.,;:!?\\":
         if url[-1] == ")" and url.count("(") >= url.count(")"):
             break
@@ -129,10 +139,13 @@ def unwrap_safelink(raw_url):
 def teams_url_priority(raw_url):
     """Bewertet einen Teams-Beitrittslink (höher = besser; 0 = kein gültiger Teams-Link)."""
     url = unwrap_safelink(raw_url)
-    if not url:
+    # Backslash, Leer-/Steuerzeichen, Port und Benutzerteil lesen Python und Browser verschieden
+    if not url or "\\" in url or re.search(r"[\s\x00-\x1f]", url):
         return 0
     try:
         parsed = urllib.parse.urlparse(url)
+        if "@" in parsed.netloc or parsed.port not in (None, 443):
+            return 0
     except ValueError:
         return 0
     scheme = (parsed.scheme or "").lower()
@@ -737,6 +750,43 @@ def process_single_email(raw_email, uid_int, base_url, api_key, deepseek_key, dr
     return resolve_res
 
 
+def skip_after_terminplaner_error(uid_int, exc):
+    """Entscheidet nach einem Fehler des Terminplaners: True = Mail überspringen, False = Lauf stoppen und
+    beim nächsten Mal wiederholen. Ein Ausfall darf keine Mail kosten, eine einzelne Mail nicht alle blockieren."""
+    code = exc.code if isinstance(exc, urllib.error.HTTPError) else None
+    if code is not None and 400 <= code < 500 and code not in (401, 403, 408, 429):
+        detail = exc.read(300).decode("utf-8", errors="replace")
+        log.warning(f"Terminplaner lehnt UID {uid_int} ab (HTTP {code}): {detail}; überspringe Mail")
+        send_telegram_notification(
+            "Teams-Link nicht übernommen",
+            f"Der Terminplaner hat den Teams-Link aus einer Mail abgelehnt (UID {uid_int}, HTTP {code}). "
+            "Bitte den Link bei Bedarf von Hand eintragen.",
+            source="teams-link-watcher",
+            logger=log,
+        )
+        return True
+
+    failures = load_json_state(FAILURES_FILE)
+    runs = int(failures.get("runs") or 0) + 1 if failures.get("uid") == uid_int else 1
+    # Nur 500 kann an der Mail selbst liegen; falscher Schlüssel, 502/503 und Verbindungsfehler nie
+    skip = code == 500 and runs >= FAILED_RUNS_BEFORE_ALARM
+    save_json_state(FAILURES_FILE, {"uid": uid_int, "runs": runs})
+    log.warning(f"Terminplaner-Fehler bei UID {uid_int} (Lauf {runs}): {exc}; {'überspringe Mail' if skip else 'Retry'}")
+    if runs % FAILED_RUNS_PER_DAY == FAILED_RUNS_BEFORE_ALARM:
+        notify_watcher_error(
+            "teams-link-watcher",
+            "Teams-Link-Wächter Fehler",
+            f"Terminplaner-Fehler seit {runs} Läufen bei Mail UID {uid_int}: {html.escape(str(exc))}. "
+            + (
+                f"Die Mail wurde übersprungen, nachholen mit: teams_link_watcher.py --uid {uid_int}"
+                if skip
+                else "Bis zur Behebung werden keine Teams-Links übernommen; danach geht es von selbst weiter."
+            ),
+            logger=log,
+        )
+    return skip
+
+
 def run_watcher(config, backfill_uids=None, dry_run=False):
     server = config.get("imap", "server")
     port = config.getint("imap", "port", fallback=993)
@@ -812,13 +862,17 @@ def run_watcher(config, backfill_uids=None, dry_run=False):
             try:
                 process_single_email(raw_email, uid_int, base_url, api_key, deepseek_key, dry_run=dry_run)
             except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
-                # Terminplaner vorübergehend nicht erreichbar -> UID nicht fortschreiben, beim nächsten Lauf erneut versuchen!
-                log.warning(f"Terminplaner nicht erreichbar bei UID {uid_int}: {exc}; stoppe Lauf zum Retry")
-                return 1
+                if not advance_state:
+                    log.error(f"Terminplaner-Fehler bei UID {uid_int}: {exc}")
+                    return 1
+                if not skip_after_terminplaner_error(uid_int, exc):
+                    return 1
             except Exception as exc:
                 log.error(f"Fehler bei Mail UID {uid_int}: {exc}", exc_info=True)
             if advance_state:
                 save_last_uid(uid_int)
+                if os.path.exists(FAILURES_FILE):
+                    os.unlink(FAILURES_FILE)
         return 0
     finally:
         if conn is not None:
