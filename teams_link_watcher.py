@@ -21,8 +21,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
+from email.errors import HeaderParseError
 from email.header import decode_header
 from email.utils import parseaddr
+from spam_watcher_common import safe_get_filename
 from zoneinfo import ZoneInfo
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -82,13 +84,16 @@ log = logging.getLogger("teams_link_watcher")
 def decode_mime_header(value):
     if not value:
         return ""
-    parts = decode_header(value)
+    try:
+        parts = decode_header(value)
+    except HeaderParseError:
+        return str(value).strip()
     out = []
     for part, charset in parts:
         if isinstance(part, bytes):
             try:
                 out.append(part.decode(charset or "utf-8", errors="replace"))
-            except (LookupError, TypeError):
+            except (LookupError, TypeError, ValueError):
                 out.append(part.decode("utf-8", errors="replace"))
         else:
             out.append(str(part))
@@ -391,7 +396,7 @@ def safe_decode_bytes(payload, charset=None):
         return ""
     try:
         return payload.decode(charset or "utf-8", errors="replace")
-    except (LookupError, TypeError):
+    except (LookupError, TypeError, ValueError):
         return payload.decode("utf-8", errors="replace")
 
 
@@ -418,7 +423,7 @@ def extract_teams_mail_payload(raw_email, imap_uid=None):
     if msg.is_multipart():
         for part in msg.walk():
             ct = (part.get_content_type() or "").lower()
-            fn = (decode_mime_header(part.get_filename() or "")).lower()
+            fn = (decode_mime_header(safe_get_filename(part) or "")).lower()
             if ct == "text/calendar" or fn.endswith(".ics"):
                 payload = part.get_payload(decode=True)
                 if payload:

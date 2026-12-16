@@ -3,6 +3,7 @@
 
 import imaplib
 import email
+from email.errors import HeaderParseError
 from email.header import decode_header
 import hashlib
 import re
@@ -20,6 +21,7 @@ import unicodedata
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, urlparse
 from email.utils import parseaddr
+from spam_watcher_common import safe_get_filename
 
 # --- Konfiguration ---
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.ini")
@@ -469,13 +471,16 @@ def decode_mime_header(header_value):
     """Dekodiert MIME-kodierte Header-Werte."""
     if not header_value:
         return ""
-    parts = decode_header(header_value)
+    try:
+        parts = decode_header(header_value)
+    except HeaderParseError:
+        return str(header_value)
     decoded = []
     for part, charset in parts:
         if isinstance(part, bytes):
             try:
                 decoded.append(part.decode(charset or "utf-8", errors="replace"))
-            except (LookupError, TypeError):
+            except (LookupError, TypeError, ValueError):
                 decoded.append(part.decode("utf-8", errors="replace"))
         else:
             decoded.append(part)
@@ -516,7 +521,7 @@ def safe_decode_bytes(payload, charset=None):
         return ""
     try:
         return payload.decode(charset or "utf-8", errors="replace")
-    except (LookupError, TypeError):
+    except (LookupError, TypeError, ValueError):
         return payload.decode("utf-8", errors="replace")
 
 
@@ -846,7 +851,7 @@ def check_attachments(msg):
     if not msg.is_multipart():
         return 0
     for part in msg.walk():
-        filename = part.get_filename()
+        filename = safe_get_filename(part)
         if filename:
             filename = decode_mime_header(filename).lower()
             ext = os.path.splitext(filename)[1]

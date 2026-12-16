@@ -3,6 +3,7 @@
 
 from datetime import datetime, timedelta, timezone
 import email
+from email.errors import HeaderParseError
 from email.header import decode_header
 from email.utils import parseaddr
 import hashlib
@@ -47,13 +48,16 @@ def decode_mime_header(value):
         return ""
     if isinstance(value, bytes):
         value = value.decode("utf-8", errors="replace")
-    parts = decode_header(str(value))
+    try:
+        parts = decode_header(str(value))
+    except HeaderParseError:
+        return str(value).strip()
     out = []
     for raw, charset in parts:
         if isinstance(raw, bytes):
             try:
                 out.append(raw.decode(charset or "utf-8", errors="replace"))
-            except LookupError:
+            except (LookupError, ValueError):
                 out.append(raw.decode("utf-8", errors="replace"))
         else:
             out.append(str(raw))
@@ -85,6 +89,15 @@ def html_to_plain_text(html_body):
     return MULTI_NL_RE.sub("\n\n", cleaned).strip()
 
 
+def safe_get_filename(part):
+    """Wie part.get_filename(), aber ohne Absturz bei unbrauchbarem RFC-2231-Zeichensatz."""
+    try:
+        return part.get_filename()
+    except ValueError:
+        value = part.get_param("filename", None, "content-disposition") or part.get_param("name")
+        return value[2] if isinstance(value, tuple) else value
+
+
 def _decode_part_payload(part):
     payload = part.get_payload(decode=True)
     if payload is None:
@@ -93,7 +106,7 @@ def _decode_part_payload(part):
     charset = part.get_content_charset() or "utf-8"
     try:
         return payload.decode(charset, errors="replace")
-    except LookupError:
+    except (LookupError, ValueError):
         return payload.decode("utf-8", errors="replace")
 
 
@@ -134,7 +147,7 @@ def extract_email_summary(raw_email, max_body_chars=DEFAULT_MAX_BODY_CHARS):
             if part.get_content_maintype() == "multipart":
                 continue
             disposition = str(part.get("Content-Disposition") or "").lower()
-            filename = part.get_filename()
+            filename = safe_get_filename(part)
             if filename:
                 attachments.append(decode_mime_header(filename)[:120])
             if "attachment" in disposition:

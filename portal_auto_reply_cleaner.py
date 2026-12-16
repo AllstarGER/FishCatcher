@@ -8,6 +8,7 @@ import unicodedata
 from configparser import ConfigParser
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from email.errors import HeaderParseError
 from email.header import decode_header
 from email.parser import BytesParser
 from email.policy import default
@@ -132,11 +133,15 @@ def decode_mime(value: str) -> str:
     if not value:
         return ""
     decoded: list[str] = []
-    for payload, charset in decode_header(value):
+    try:
+        parts = decode_header(value)
+    except HeaderParseError:
+        return str(value)
+    for payload, charset in parts:
         if isinstance(payload, bytes):
             try:
                 decoded.append(payload.decode(charset or "utf-8", errors="replace"))
-            except (LookupError, TypeError):
+            except (LookupError, TypeError, ValueError):
                 decoded.append(payload.decode("utf-8", errors="replace"))
         else:
             decoded.append(payload)

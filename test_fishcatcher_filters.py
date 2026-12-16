@@ -771,6 +771,49 @@ class PortalAutoReplyCleanerHardeningTests(unittest.TestCase):
         cleaner = load_cleaner()
         self.assertEqual(cleaner.decode_mime("=?unknown-8bit?Q?Test_Betreff?="), "Test Betreff")
 
+    def test_broken_header_never_raises_in_any_decoder(self):
+        # Ein defekter Betreff stoppte sonst FishCatcher und damit die ganze FreeScout-Kette.
+        import spam_watcher_common
+        with patch.object(logging, "basicConfig"):  # sonst landet die Testausgabe im Live-Log
+            import teams_link_watcher
+        decoders = {
+            "fishcatcher": fc.decode_mime_header,
+            "auto_reply_cleaner": load_cleaner().decode_mime,
+            "spam_watcher_common": spam_watcher_common.decode_mime_header,
+            "teams_link_watcher": teams_link_watcher.decode_mime_header,
+        }
+        for name, decode in decoders.items():
+            for broken in ("=?utf-8?B?A?=", "=?utf-8?B?QUJDR?= Rechnung", "=?a\x00b?Q?Rechnung?="):
+                with self.subTest(decoder=name, header=broken):
+                    self.assertTrue(decode(broken))
+
+    def test_broken_body_charset_and_filename_do_not_bypass_checks(self):
+        # Sonst bricht das Scoring ab und die Mail bleibt ungeprüft in der INBOX.
+        import email
+        import spam_watcher_common
+        with patch.object(logging, "basicConfig"):  # sonst landet die Testausgabe im Live-Log
+            import teams_link_watcher
+        for charset in ("idna", "undefined"):
+            raw = (
+                "From: a@example.com\r\nSubject: Test\r\nMIME-Version: 1.0\r\n"
+                'Content-Type: multipart/mixed; boundary="b"\r\n\r\n'
+                f'--b\r\nContent-Type: text/plain; charset="{charset}"\r\n\r\nKonto gesperrt\r\n'
+                "--b\r\nContent-Type: application/octet-stream\r\n"
+                f"Content-Disposition: attachment; filename*={charset}''rechnung.exe\r\n\r\nx\r\n--b--\r\n"
+            ).encode()
+            msg = email.message_from_bytes(raw)
+            with self.subTest(charset=charset, part="body"):
+                self.assertIn("Konto gesperrt", fc.get_body(msg))
+            with self.subTest(charset=charset, part="score"):
+                _, details = fc.calculate_score(msg)
+                self.assertIn("suspicious_attachments=35", details)
+            with self.subTest(charset=charset, part="spam_watcher"):
+                summary = str(spam_watcher_common.extract_email_summary(raw))
+                self.assertIn("Konto gesperrt", summary)
+                self.assertIn("rechnung.exe", summary)
+            with self.subTest(charset=charset, part="teams_watcher"):
+                teams_link_watcher.extract_teams_mail_payload(raw)
+
 
 if __name__ == "__main__":
     unittest.main()
