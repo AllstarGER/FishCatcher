@@ -117,6 +117,15 @@ $conversations = \App\Conversation::with(['customer', 'threads' => function ($q)
     }])
     ->where('status', \App\Conversation::STATUS_SPAM)
     ->where('state', \App\Conversation::STATE_PUBLISHED)
+    // Von Mitarbeitern als Spam markiert ist Spam: FreeScout schreibt dabei eine Statuszeile mit Benutzer.
+    ->whereNotExists(function ($q) {
+        $q->select(\DB::raw(1))->from('threads')
+          ->whereColumn('threads.conversation_id', 'conversations.id')
+          ->where('threads.type', \App\Thread::TYPE_LINEITEM)
+          ->where('threads.action_type', \App\Thread::ACTION_TYPE_STATUS_CHANGED)
+          ->where('threads.status', \App\Thread::STATUS_SPAM)
+          ->whereNotNull('created_by_user_id');
+    })
     ->where('updated_at', '>=', $cutoff)
     ->orderBy('updated_at', 'desc')
     ->limit(100)

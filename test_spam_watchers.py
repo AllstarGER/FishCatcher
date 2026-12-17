@@ -480,6 +480,14 @@ class ReviewFindingsTests(unittest.TestCase):
         self.assertNotIn("->limit(", eager)
         self.assertIn("$c->threads->take(3)", fsw.PHP_LIST_SPAM_SCRIPT)
 
+    def test_freescout_skips_tickets_staff_marked_as_spam(self):
+        # Von Hand als Spam markiert ist Spam (Entscheidung 18.12.2026, Befund 16): FreeScout legt dabei eine
+        # Statuszeile mit status=Spam und created_by_user_id an; solche Tickets fasst der Wächter nicht an.
+        query = fsw.PHP_LIST_SPAM_SCRIPT.split("->where('status', \\App\\Conversation::STATUS_SPAM)", 1)[1].split("->get()", 1)[0]
+        self.assertIn("whereNotExists", query)
+        for part in ("TYPE_LINEITEM", "ACTION_TYPE_STATUS_CHANGED", "Thread::STATUS_SPAM", "whereNotNull('created_by_user_id')"):
+            self.assertIn(part, query)
+
     def test_freescout_watcher_reads_password_with_percent(self):
         fake = FakeImap()
         with tempfile.TemporaryDirectory() as tmp:
