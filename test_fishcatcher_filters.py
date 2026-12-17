@@ -1,3 +1,6 @@
+import logging
+logging.basicConfig(handlers=[logging.NullHandler()], force=True)  # Tests nie ins Live-Log (/var/log/...)
+
 import configparser
 import importlib.util
 import logging
@@ -379,7 +382,7 @@ class ExpungeTests(unittest.TestCase):
     def test_without_uidplus_falls_back_to_expunge(self):
         mail = self.FakeMail(("IMAP4REV1",))
         load_cleaner().expunge_deleted_uids(mail, [b"7"])
-        self.assertEqual(mail.calls, [("expunge",)])
+        self.assertEqual(mail.calls, [("uid", "SEARCH", None, "DELETED"), ("expunge",)])
 
 
 class ImapUnavailableTests(unittest.TestCase):
@@ -841,6 +844,56 @@ class PortalAutoReplyCleanerHardeningTests(unittest.TestCase):
                 self.assertIn("rechnung.exe", summary)
             with self.subTest(charset=charset, part="teams_watcher"):
                 teams_link_watcher.extract_teams_mail_payload(raw)
+
+
+class RawHeaderAndExpungeSafetyTests(unittest.TestCase):
+    RAW = (b"From: Bank \xc3\xbc <alert@evil.example>\r\nReply-To: x@other.example\r\n"
+           b"Authentication-Results: mx; spf=fail; \xc3\xbc\r\nSubject: Konto gesperr\xc3\xbc\r\n\r\nHallo")
+
+    def test_raw_byte_headers_are_scored(self):
+        import email as email_mod
+        msg = email_mod.message_from_bytes(self.RAW)
+        self.assertEqual(fc.check_auth_results(msg), 15)
+        self.assertGreater(fc.check_from_reply_mismatch(msg), 0)
+        score, details = fc.calculate_score(msg)
+        self.assertIn("auth_results=15", details)
+
+    class Conn:
+        def __init__(self, caps, server_caps, deleted):
+            self.capabilities, self.server_caps, self.deleted, self.calls = caps, server_caps, deleted, []
+
+        def capability(self):
+            return "OK", [" ".join(self.server_caps).encode()]
+
+        def uid(self, cmd, *args):
+            self.calls.append((cmd,) + args)
+            if cmd == "SEARCH":
+                return "OK", [" ".join(self.deleted).encode()]
+            return "OK", [None]
+
+        def expunge(self):
+            self.calls.append(("EXPUNGE-ALL",))
+            return "OK", [None]
+
+    def test_uidplus_announced_only_after_login_is_used(self):
+        conn = self.Conn(("IMAP4REV1",), ("IMAP4REV1", "UIDPLUS"), ["42", "77"])
+        self.assertTrue(fc.move_to_folder(conn, b"42", "Fish"))
+        self.assertIn(("EXPUNGE", "42"), conn.calls)
+        self.assertNotIn(("EXPUNGE-ALL",), conn.calls)
+
+    def test_without_uidplus_foreign_deleted_mail_is_not_expunged(self):
+        conn = self.Conn(("IMAP4REV1",), ("IMAP4REV1",), ["42", "77"])
+        self.assertFalse(fc.move_to_folder(conn, b"42", "Fish"))
+        self.assertNotIn(("EXPUNGE-ALL",), conn.calls)
+        conn = self.Conn(("IMAP4REV1",), ("IMAP4REV1",), ["42"])
+        self.assertTrue(fc.move_to_folder(conn, b"42", "Fish"))
+        self.assertIn(("EXPUNGE-ALL",), conn.calls)
+
+    def test_cleaner_does_not_expunge_foreign_deleted_mail(self):
+        conn = self.Conn(("IMAP4REV1",), ("IMAP4REV1",), ["7", "9"])
+        with self.assertRaises(RuntimeError):
+            load_cleaner().expunge_deleted_uids(conn, [b"7"])
+        self.assertNotIn(("EXPUNGE-ALL",), conn.calls)
 
 
 if __name__ == "__main__":

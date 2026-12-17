@@ -1,3 +1,6 @@
+import logging
+logging.basicConfig(handlers=[logging.NullHandler()], force=True)  # Tests nie ins Live-Log (/var/log/...)
+
 import configparser
 import email
 import importlib.util

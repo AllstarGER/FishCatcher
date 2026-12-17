@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Unit-Tests für spam_watcher_common, freescout_spam_watcher, gmail_spam_watcher und FishCatcher-Whitelist."""
 
+import logging
+logging.basicConfig(handlers=[logging.NullHandler()], force=True)  # Tests nie ins Live-Log (/var/log/...)
+
 from datetime import datetime, timezone
 import configparser
 import email

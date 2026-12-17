@@ -19,6 +19,8 @@ from zoneinfo import ZoneInfo
 import imaplib
 import mysql.connector
 
+from spam_watcher_common import imap_expunge_uids
+
 BACKEND_ENV_PATH = Path("/home/users/wao/www/werksarzt-online.de/portal/Health-Card-Backend/.env")
 IMAP_CONFIG_PATH = Path("/opt/fishcatcher/config.ini")
 LOG_PATH = Path("/var/log/portal-auto-reply-cleaner.log")
@@ -355,19 +357,8 @@ def acquire_lock(path: Path):
 
 
 def expunge_deleted_uids(mail, uids: list[bytes]) -> None:
-    if not uids:
-        return
-    uid_set = b",".join(uids).decode()
-    capabilities = {cap.upper() for cap in getattr(mail, "capabilities", ())}  # imaplib liefert str
-    if "UIDPLUS" in capabilities:
-        status, _ = mail.uid("EXPUNGE", uid_set)
-        if status != "OK":
-            raise RuntimeError(f"UID EXPUNGE failed for {uid_set}: {status}")
-        return
-
-    status, _ = mail.expunge()
-    if status != "OK":
-        raise RuntimeError(f"EXPUNGE failed: {status}")
+    if uids and not imap_expunge_uids(mail, uids, logger=logging):
+        raise RuntimeError(f"EXPUNGE failed for {b','.join(uids).decode()}")
 
 
 def imap_unavailable(error) -> int:

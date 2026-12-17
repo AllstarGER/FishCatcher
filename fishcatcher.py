@@ -21,7 +21,7 @@ import unicodedata
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, urlparse
 from email.utils import parseaddr
-from spam_watcher_common import HTML_EXTENSIONS, extract_links, html_to_plain_text, is_html_part, safe_get_filename
+from spam_watcher_common import HTML_EXTENSIONS, extract_links, html_to_plain_text, imap_expunge_single_uid, is_html_part, safe_get_filename
 
 # --- Konfiguration ---
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.ini")
@@ -720,6 +720,11 @@ def is_safe_url(url):
     return domain_matches(domain, SAFE_URL_DOMAINS)
 
 
+def header_text(msg, name):
+    """Kopfzeile immer als Text: Rohe Bytes liefert email als Header-Objekt ohne .lower()."""
+    return str(msg.get(name, "") or "")
+
+
 def check_auth_results(msg):
     """Prüft SPF/DKIM/DMARC aus Authentication-Results Header.
 
@@ -727,7 +732,7 @@ def check_auth_results(msg):
     und 'none' (nicht konfiguriert, bei kleinen Firmen normal).
     """
     score = 0
-    auth = msg.get("Authentication-Results", "")
+    auth = header_text(msg, "Authentication-Results")
     if not auth:
         return 0
     auth_lower = auth.lower()
@@ -753,8 +758,8 @@ def check_auth_results(msg):
 
 def check_from_reply_mismatch(msg):
     """Prüft ob From-Domain und Reply-To-Domain unterschiedlich sind (Subdomains erlaubt)."""
-    from_addr = parseaddr(decode_mime_header(msg.get("From", "")))[1].lower()
-    reply_to = parseaddr(decode_mime_header(msg.get("Reply-To", "")))[1].lower()
+    from_addr = parseaddr(decode_mime_header(header_text(msg, "From")))[1].lower()
+    reply_to = parseaddr(decode_mime_header(header_text(msg, "Reply-To")))[1].lower()
     if not reply_to or not from_addr:
         return 0
     from_domain = normalize_domain(from_addr.split("@")[-1]) if "@" in from_addr else ""
@@ -880,8 +885,8 @@ def check_encoding_tricks(msg):
     Mails Phishing (apoBank-/Volksbank-/ELSTER-Welle 2026). Rein kyrillische
     Namen sind dagegen normale Patienten und zaehlen nicht.
     """
-    from_header = decode_mime_header(msg.get("From", ""))
-    subject = decode_mime_header(msg.get("Subject", ""))
+    from_header = decode_mime_header(header_text(msg, "From"))
+    subject = decode_mime_header(header_text(msg, "Subject"))
     display_name = parseaddr(from_header)[0] or from_header
     if has_invisible_chars(display_name) or has_invisible_chars(subject):
         return 45
@@ -900,7 +905,7 @@ def check_freemail_institution(msg):
     if not domain_matches(from_domain, FREEMAIL_DOMAINS):
         return 0
     score = 0
-    display_name = parseaddr(decode_mime_header(msg.get("From", "")))[0]
+    display_name = parseaddr(decode_mime_header(header_text(msg, "From")))[0]
     display_text = normalize_match_text(display_name)
     if display_text and "@" not in display_text and INSTITUTIONAL_DISPLAY_PATTERN.search(display_text):
         score += 25
@@ -915,7 +920,7 @@ def check_from_domain_spoofing(msg):
     Flaggt nur bei verdächtigen TLDs oder offensichtlichen Typos.
     Regionale Varianten (sparkasse-siegen.de etc.) sind legitim.
     """
-    from_addr = parseaddr(msg.get("From", ""))[1].lower()
+    from_addr = parseaddr(header_text(msg, "From"))[1].lower()
     if not from_addr or "@" not in from_addr:
         return 0
     domain = from_addr.split("@")[-1]
@@ -956,7 +961,7 @@ def domain_matches(domain, allowed_domains):
 
 
 def get_from_domain(msg):
-    from_addr = parseaddr(msg.get("From", ""))[1].lower()
+    from_addr = parseaddr(header_text(msg, "From"))[1].lower()
     if not from_addr or "@" not in from_addr:
         return ""
     return normalize_domain(from_addr.split("@")[-1])
@@ -1000,8 +1005,8 @@ def get_brand_spoofing_score(msg, body=None):
     if body is None:
         body = get_body(msg)
 
-    subject = decode_mime_header(msg.get("Subject", ""))
-    from_header = decode_mime_header(msg.get("From", ""))
+    subject = decode_mime_header(header_text(msg, "Subject"))
+    from_header = decode_mime_header(header_text(msg, "From"))
     display_name = parseaddr(from_header)[0]
     from_domain = get_from_domain(msg)
     from_tld = get_domain_tld(from_domain)
@@ -1109,8 +1114,8 @@ def sender_domain_matches_generic_bank_claim(from_domain, claim_tokens):
 
 
 def get_bank_claim_parts(msg):
-    subject = decode_mime_header(msg.get("Subject", ""))
-    from_header = decode_mime_header(msg.get("From", ""))
+    subject = decode_mime_header(header_text(msg, "Subject"))
+    from_header = decode_mime_header(header_text(msg, "From"))
     display_name = parseaddr(from_header)[0]
     return subject, display_name
 
@@ -1126,7 +1131,7 @@ def get_bank_sender_claim_mismatch_score(msg, body=None):
         return 0
 
     has_context = text_has_bank_abuse_context(subject, body[:1000])
-    from_header = decode_mime_header(msg.get("From", ""))
+    from_header = decode_mime_header(header_text(msg, "From"))
     from_addr = parseaddr(from_header)[1].lower()
     local_part = from_addr.split("@", 1)[0] if "@" in from_addr else ""
     local_text = re.sub(r"[-_.+]+", " ", local_part)
@@ -1359,7 +1364,7 @@ def _get_legit_domains(brand):
 def calculate_score(msg):
     """Berechnet den Phishing-Score einer Mail."""
     body = get_body(msg)
-    subject = decode_mime_header(msg.get("Subject", ""))
+    subject = decode_mime_header(header_text(msg, "Subject"))
     details = []
 
     checks = [
@@ -1417,10 +1422,10 @@ def ask_claude(msg, config, details=None):
     """Fragt Claude ob eine E-Mail Phishing ist."""
     claude_bin = config.get("claude", "binary", fallback="/root/.local/bin/claude")
     claude_model = config.get("claude", "model", fallback="sonnet")
-    subject = decode_mime_header(msg.get("Subject", ""))
-    from_addr = msg.get("From", "")
-    reply_to = msg.get("Reply-To", "")
-    auth_results = msg.get("Authentication-Results", "")
+    subject = decode_mime_header(header_text(msg, "Subject"))
+    from_addr = header_text(msg, "From")
+    reply_to = header_text(msg, "Reply-To")
+    auth_results = header_text(msg, "Authentication-Results")
     body = get_body(msg)[:3000]
 
     prompt = (
@@ -1570,19 +1575,7 @@ def ensure_fish_folder(imap_conn, folder_name):
 
 
 def expunge_single_uid(imap_conn, uid):
-    """Expunged gezielt eine einzelne UID via UIDPLUS (falls unterstuetzt), sonst Fallback."""
-    uid_str = uid.decode() if isinstance(uid, bytes) else str(uid)
-    capabilities = {
-        (cap.decode() if isinstance(cap, bytes) else str(cap)).upper()
-        for cap in getattr(imap_conn, "capabilities", ())
-    }
-    if "UIDPLUS" in capabilities:
-        status, _ = imap_conn.uid("EXPUNGE", uid_str)
-        if status == "OK":
-            return True
-        log.warning(f"UID EXPUNGE fuer UID {uid_str} fehlgeschlagen ({status}), nutze Fallback-EXPUNGE")
-    status, _ = imap_conn.expunge()
-    return status == "OK"
+    return imap_expunge_single_uid(imap_conn, uid, logger=log)
 
 
 def move_to_folder(imap_conn, uid, folder_name):
@@ -1610,7 +1603,7 @@ def is_rescued_from_spam(msg, raw_email=b"", registry_path=None):
         from spam_watcher_common import is_rescued_message_entry
         raw_sha256 = hashlib.sha256(raw_email).hexdigest() if raw_email else ""
         return is_rescued_message_entry(
-            message_id=msg.get("Message-ID", ""),
+            message_id=header_text(msg, "Message-ID"),
             raw_sha256=raw_sha256,
             registry_path=path,
         )
@@ -1737,8 +1730,8 @@ def process_mailbox(config):
 
             raw_email = msg_data[0][1]
             msg = email.message_from_bytes(raw_email)
-            subject = decode_mime_header(msg.get("Subject", ""))
-            from_addr = msg.get("From", "")
+            subject = decode_mime_header(header_text(msg, "Subject"))
+            from_addr = header_text(msg, "From")
             if is_rescued_from_spam(msg, raw_email):
                 log.info(
                     f"Mail UID {uid_int} '{subject}' von {from_addr}: "

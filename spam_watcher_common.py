@@ -349,17 +349,34 @@ def imap_supports_capability(imap_conn, cap_name):
     return target in caps
 
 
-def imap_expunge_single_uid(imap_conn, uid, logger=None):
-    """Expunged gezielt eine UID via UIDPLUS, sonst Fallback auf EXPUNGE."""
-    uid_str = uid.decode() if isinstance(uid, bytes) else str(uid)
+def imap_expunge_uids(imap_conn, uids, logger=None):
+    """Entfernt gezielt die genannten, als \\Deleted markierten UIDs.
+
+    1blu meldet UIDPLUS erst nach dem Login, daher Fähigkeiten bei Bedarf neu abfragen.
+    Ohne UIDPLUS läuft das allgemeine EXPUNGE nur, wenn keine fremde Mail zum Löschen markiert ist.
+    """
+    uid_strs = [u.decode() if isinstance(u, bytes) else str(u) for u in uids]
+    uid_set = ",".join(uid_strs)
+    if not imap_supports_capability(imap_conn, "UIDPLUS"):
+        refresh_imap_capabilities(imap_conn)
     if imap_supports_capability(imap_conn, "UIDPLUS"):
-        status, _ = imap_conn.uid("EXPUNGE", uid_str)
+        status, _ = imap_conn.uid("EXPUNGE", uid_set)
         if status == "OK":
             return True
         if logger:
-            logger.warning(f"UID EXPUNGE für UID {uid_str} fehlgeschlagen ({status}), nutze Fallback-EXPUNGE")
+            logger.warning(f"UID EXPUNGE für UID {uid_set} fehlgeschlagen ({status})")
+    status, data = imap_conn.uid("SEARCH", None, "DELETED")
+    flagged = set(((data or [b""])[0] or b"").split()) if status == "OK" else None
+    if flagged is None or not {f.decode() for f in flagged} <= set(uid_strs):
+        if logger:
+            logger.warning(f"Kein EXPUNGE für UID {uid_set}: im Ordner sind weitere Mails zum Löschen markiert")
+        return False
     status, _ = imap_conn.expunge()
     return status == "OK"
+
+
+def imap_expunge_single_uid(imap_conn, uid, logger=None):
+    return imap_expunge_uids(imap_conn, [uid], logger=logger)
 
 
 def imap_move_uid(imap_conn, uid, dest_folder, logger=None):
