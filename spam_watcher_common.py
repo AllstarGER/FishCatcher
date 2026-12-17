@@ -70,6 +70,15 @@ def decode_mime_header(value):
     return "".join(out).strip()
 
 
+def parse_address_header(value):
+    """(Anzeigename, Adresse) aus From/Reply-To: erst parseaddr auf den Rohwert, dann nur den Namen dekodieren.
+
+    Umgekehrt zerlegt ein kodiertes Komma ("=?utf-8?q?M=C3=BCller=2C_Hans?=") die Adresse.
+    """
+    name, addr = parseaddr(str(value or ""))
+    return decode_mime_header(name), addr
+
+
 def normalize_message_id(value):
     """Normalisiert eine Message-ID (kleingeschrieben, getrimmt)."""
     if not value:
@@ -131,7 +140,7 @@ def has_phishing_signals(raw_email):
     try:
         import fishcatcher  # erst hier: fishcatcher importiert selbst aus diesem Modul
 
-        config = configparser.ConfigParser()
+        config = configparser.RawConfigParser()  # Werte mit % (Passwörter) nicht interpolieren
         config.read(fishcatcher.CONFIG_PATH)
         msg = email.message_from_bytes(bytes(raw_email))
         score, _ = fishcatcher.calculate_score(msg)
@@ -162,12 +171,10 @@ def extract_email_summary(raw_email, max_body_chars=DEFAULT_MAX_BODY_CHARS):
 
     msg = email.message_from_bytes(raw_bytes)
     from_raw = decode_mime_header(msg.get("From", ""))
-    from_name, from_email = parseaddr(from_raw)
-    from_name = decode_mime_header(from_name)
+    from_name, from_email = parse_address_header(msg.get("From", ""))
     from_email = (from_email or "").strip().lower()
 
-    reply_to_raw = decode_mime_header(msg.get("Reply-To", ""))
-    _, reply_to_email = parseaddr(reply_to_raw)
+    _, reply_to_email = parse_address_header(msg.get("Reply-To", ""))
     reply_to_email = (reply_to_email or "").strip().lower()
 
     to_raw = decode_mime_header(msg.get("To", ""))
@@ -481,7 +488,11 @@ def record_rescued_message(message_id="", raw_sha256="", registry_path=RESCUED_R
 
 
 def is_rescued_message_entry(message_id="", raw_sha256="", registry_path=RESCUED_REGISTRY_PATH, now_ts=None):
-    """Prüft, ob eine E-Mail per Message-ID oder SHA-256 vom Spam-Wächter freigegeben wurde."""
+    """Prüft, ob genau diese Rohmail (SHA-256) vom Spam-Wächter freigegeben wurde.
+
+    Die Message-ID allein zählt nicht: sie wählt der Absender, eine gerettete ID würde sonst jede weitere
+    Mail mit derselben ID 30 Tage an allen Prüfungen vorbeilassen. message_id bleibt nur für Aufrufer.
+    """
     if not os.path.exists(registry_path):
         return False
     ts = now_ts if now_ts is not None else time.time()
@@ -489,12 +500,6 @@ def is_rescued_message_entry(message_id="", raw_sha256="", registry_path=RESCUED
     state = load_json_state(registry_path, default={})
     if not isinstance(state, dict):
         return False
-    norm_id = normalize_message_id(message_id)
-    msg_ids = state.get("message_ids", {})
-    if norm_id and isinstance(msg_ids, dict):
-        entry_ts = msg_ids.get(norm_id)
-        if isinstance(entry_ts, (int, float)) and entry_ts >= cutoff:
-            return True
     hashes = state.get("sha256", {})
     if raw_sha256 and isinstance(hashes, dict):
         entry_ts = hashes.get(str(raw_sha256).lower())
@@ -543,6 +548,8 @@ def classify_with_deepseek(
             parsed = json.loads(resp.read().decode("utf-8"))
         content = parsed["choices"][0]["message"]["content"]
         result = json.loads(content)
+        if not isinstance(result, dict):
+            raise ValueError(f"Antwort ist kein JSON-Objekt: {content[:80]!r}")
     except Exception as exc:
         if logger:
             logger.warning(f"DeepSeek-Klassifizierung fehlgeschlagen: {exc}")

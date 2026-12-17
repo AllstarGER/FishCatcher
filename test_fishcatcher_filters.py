@@ -896,5 +896,98 @@ class RawHeaderAndExpungeSafetyTests(unittest.TestCase):
         self.assertNotIn(("EXPUNGE-ALL",), conn.calls)
 
 
+class ReviewFindingsTests(unittest.TestCase):
+    """Befunde 11, 13, 17 aus dem Review vom 15.12.2026."""
+
+    def test_encoded_comma_in_display_name_keeps_the_address(self):
+        import email as email_mod  # wie live: compat32-Parser, EmailMessage würde den Namen schon quoten
+
+        msg = email_mod.message_from_bytes(
+            b"From: =?utf-8?q?M=C3=BCller=2C_Hans?= <hans@firma.de>\r\n"
+            b"Reply-To: attacker@evil.example\r\nSubject: Frage\r\n\r\nHallo")
+        self.assertEqual(fc.check_from_reply_mismatch(msg), 20)
+        dhl = email_mod.message_from_bytes(
+            b"From: =?utf-8?q?DHL=2C_Kundenservice?= <info@evil.example>\r\nSubject: Paket\r\n\r\nIhre Sendung")
+        self.assertEqual(fc.get_brand_spoofing_score(dhl), 40)
+
+    def _run(self, imap_cls, last_uid=None, uidvalidity=None):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            files = {name: pathlib.Path(tmp) / name for name in ("last", "uidval", "unavail", "moves")}
+            if last_uid is not None:
+                files["last"].write_text(last_uid)
+            if uidvalidity is not None:
+                files["uidval"].write_text(uidvalidity)
+            with patch.object(fc, "STATE_FILE", str(files["last"])), \
+                 patch.object(fc, "UIDVALIDITY_FILE", str(files["uidval"])), \
+                 patch.object(fc, "IMAP_UNAVAILABLE_MARKER", str(files["unavail"])), \
+                 patch.object(fc, "MOVE_FAILURES_FILE", str(files["moves"]), create=True), \
+                 patch.object(fc.imaplib, "IMAP4_SSL", imap_cls):
+                results = []
+                for _ in range(3):
+                    try:
+                        fc.process_mailbox(ProcessMailboxHardeningTests()._make_config())
+                        results.append("ok")
+                    except RuntimeError:
+                        results.append("error")
+                    results.append(files["last"].read_text() if files["last"].exists() else None)
+                    results.append(files["uidval"].read_text() if files["uidval"].exists() else None)
+                return results
+
+    @staticmethod
+    def _imap(search_status="OK", copy_status="OK", calls=None):
+        raw = make_msg("Kunde <kunde@firma.de>", "Paket", "Hallo").as_bytes()
+
+        class FakeIMAP:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def login(self, *args):
+                return "OK", []
+
+            def list(self):
+                return "OK", [b'(\\HasNoChildren) "/" "Fish"']
+
+            select = logout = login
+
+            def response(self, code):
+                return code, [b"2"]
+
+            def uid(self, cmd, *args):
+                if calls is not None:
+                    calls.append(cmd)
+                if cmd == "SEARCH":
+                    return (search_status if args[-1] == "ALL" else "OK"), [b"10"]
+                if cmd == "FETCH":
+                    return "OK", [(b"1 (BODY[] {10})", raw), b")"]
+                if cmd == "COPY":
+                    return copy_status, [b"[OVERQUOTA] Quota exceeded"]
+                return "OK", [None]
+
+            capabilities = ("UIDPLUS",)
+
+        return FakeIMAP
+
+    def test_failed_search_never_stores_uid_zero(self):
+        # Neue UIDVALIDITY + SEARCH NO: nichts speichern, auch die neue UIDVALIDITY nicht
+        with patch.object(fc, "notify_failure"):
+            self.assertEqual(self._run(self._imap("NO"), last_uid="9", uidvalidity="1")[:3], ["error", "9", "1"])
+            # .last_uid fehlt + SEARCH NO: keine 0 anlegen
+            self.assertEqual(self._run(self._imap("NO"))[:2], ["error", None])
+
+    def test_failed_copy_to_fish_keeps_uid_and_gives_up_after_three_runs(self):
+        calls = []
+        with patch.object(fc, "calculate_score", return_value=(90, ["test=90"])), \
+             patch.object(fc, "requires_claude_review", return_value=False), \
+             patch.object(fc, "notify_failure") as notify:
+            results = self._run(self._imap(copy_status="NO", calls=calls), last_uid="9", uidvalidity="2")
+        self.assertEqual(results[0::3], ["error", "error", "ok"])
+        self.assertEqual(results[1::3], ["9", "9", "10"])
+        self.assertEqual(calls.count("COPY"), 3)
+        notify.assert_called_once()
+        self.assertIn("UID 10", str(notify.call_args[0][0]))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -111,9 +111,9 @@ $days = max(1, min(30, (int)($input['days'] ?? 3)));
 $cutoff = \Carbon\Carbon::now()->subDays($days);
 
 $conversations = \App\Conversation::with(['customer', 'threads' => function ($q) {
+        // kein limit() hier: beim Eager Loading gälte es für alle Tickets zusammen, nicht je Ticket
         $q->whereIn('type', [\App\Thread::TYPE_CUSTOMER, \App\Thread::TYPE_MESSAGE])
-          ->orderBy('created_at', 'asc')
-          ->limit(3);
+          ->orderBy('created_at', 'asc');
     }])
     ->where('status', \App\Conversation::STATUS_SPAM)
     ->where('state', \App\Conversation::STATE_PUBLISHED)
@@ -129,7 +129,7 @@ foreach ($conversations as $c) {
     $customerEmail = (string)($c->customer_email ?: ($customer ? $customer->getMainEmail() : ''));
     $bodies = [];
     $linkHtml = '';
-    foreach ($c->threads as $t) {
+    foreach ($c->threads->take(3) as $t) {
         if (preg_match_all('/<(?:a|form|area)\b[^>]*>/i', (string)$t->body, $m)) {
             $linkHtml .= implode('', $m[0]);
         }
@@ -418,7 +418,13 @@ def scan_1blu_imap(
                     continue
 
                 raw_email = msg_data[0][1]
-                mail = extract_email_summary(raw_email)
+                try:
+                    mail = extract_email_summary(raw_email)
+                except Exception as exc:
+                    # Eine kaputte Mail darf die übrigen nicht blockieren
+                    log.error(f"1blu/{folder} UID {uid.decode()}: Mail nicht lesbar, überspringe: {exc}", exc_info=True)
+                    summary["skipped"] += 1  # nicht "errors": das zählt als KI-Ausfall
+                    continue
                 dedup_id = mail["message_id"] or mail["raw_sha256"]
                 state_key = f"{folder}:{dedup_id}"
                 prev = state_imap.get(state_key)
@@ -712,7 +718,7 @@ def main():
 
     if args.source in ("all", "imap"):
         try:
-            config = configparser.ConfigParser()
+            config = configparser.RawConfigParser()  # Passwörter mit % nicht interpolieren
             config.read(args.config)
             imap_res = scan_1blu_imap(
                 config,

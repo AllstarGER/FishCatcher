@@ -199,7 +199,17 @@ class SpamWatcherCommonTests(unittest.TestCase):
                 raw_sha256="deadbeef",
                 registry_path=reg,
             )
+            # Die Message-ID wählt der Absender: allein reicht sie nie für eine Freigabe
+            self.assertFalse(fishcatcher.is_rescued_from_spam(msg, raw, registry_path=reg))
+
+            common.record_rescued_message(
+                message_id="<rescued-999@firma.de>",
+                raw_sha256=common.extract_email_summary(raw)["raw_sha256"],
+                registry_path=reg,
+            )
             self.assertTrue(fishcatcher.is_rescued_from_spam(msg, raw, registry_path=reg))
+            other = raw.replace(b"Bitte um Rueckruf.", b"Konto gesperrt, hier klicken")
+            self.assertFalse(fishcatcher.is_rescued_from_spam(email.message_from_bytes(other), other, registry_path=reg))
 
             # Fallback per SHA-256 auch ohne Message-ID
             raw_no_id = b"From: kunde@firma.de\r\nSubject: Ohne ID\r\n\r\nHallo Welt"
@@ -385,6 +395,106 @@ class FreeScoutWatcherTests(unittest.TestCase):
             self.assertIn(("uid", "STORE", "INBOX", ("555", "-FLAGS.SILENT", "(\\Seen)")), fake.calls)
             self.assertIn(("uid", "STORE", "Spam", ("12", "+FLAGS.SILENT", "(\\Deleted)")), fake.calls)
             self.assertIn(("expunge", "Spam"), fake.calls)
+
+
+class ReviewFindingsTests(unittest.TestCase):
+    """Befunde 11, 14, 15, 19 aus dem Review vom 15.12.2026."""
+
+    def test_encoded_comma_in_display_name_keeps_the_address(self):
+        summary = common.extract_email_summary(
+            b"From: =?utf-8?q?M=C3=BCller=2C_Hans?= <hans@firma.de>\r\n"
+            b"Reply-To: =?utf-8?q?DHL=2C_Service?= <x@evil.example>\r\nSubject: t\r\n\r\nHallo"
+        )
+        self.assertEqual((summary["from_name"], summary["from_email"]), ("Müller, Hans", "hans@firma.de"))
+        self.assertEqual(summary["reply_to"], "x@evil.example")
+
+    def test_classifier_ignores_json_that_is_not_an_object(self):
+        for content in ("[]", "null", '"rescue"'):
+            body = json.dumps({"choices": [{"message": {"content": content}}]}).encode()
+            resp = mock.MagicMock()
+            resp.__enter__.return_value.read.return_value = body
+            with self.subTest(content=content), mock.patch.object(common.urllib.request, "urlopen", return_value=resp):
+                self.assertIsNone(common.classify_with_deepseek({}, "p", "k"))
+
+    @staticmethod
+    def _summary_breaking_first_mail():
+        real = common.extract_email_summary
+        calls = []
+
+        def fake(raw):
+            calls.append(raw)
+            if len(calls) == 1:
+                raise ValueError("kaputte Mail")
+            return real(raw)
+        return fake
+
+    @staticmethod
+    def _classifier(*_args, **_kwargs):
+        return {"action": "keep_spam", "confidence": "high", "category": "spam", "reason": "Werbung"}
+
+    def test_unreadable_mail_does_not_stop_the_imap_scan(self):
+        raw = b"From: k@firma.de\r\nSubject: Termin\r\n\r\nHallo\r\n"
+        fake = FakeImap(
+            list_lines=[b'(\\HasNoChildren) "/" "Spam"'], capabilities=("UIDPLUS",),
+            search_uids={"Spam": [b"7", b"8"]}, messages={("Spam", b"7"): raw, ("Spam", b"8"): raw},
+        )
+        config = configparser.RawConfigParser()
+        config.read_dict({"imap": {"server": "x", "port": "993", "user": "u", "password": "p"}})
+        with mock.patch.object(fsw.imaplib, "IMAP4_SSL", return_value=fake), \
+                mock.patch.object(fsw, "extract_email_summary", side_effect=self._summary_breaking_first_mail()):
+            res = fsw.scan_1blu_imap(config, "k", {}, dry_run=True, classifier_fn=self._classifier)
+        self.assertEqual((res["checked"], res["skipped"], res["kept_spam"]), (1, 1, 1))
+
+    def test_unreadable_mail_does_not_stop_the_gmail_scan(self):
+        raw = b"From: k@firma.de\r\nSubject: Angebot\r\n\r\nHallo\r\n"
+        fake = FakeImap(
+            list_lines=[b'(\\HasNoChildren \\Junk) "/" "[Gmail]/Spam"', b'(\\HasNoChildren \\Trash) "/" "[Gmail]/Trash"'],
+            search_uids={"[Gmail]/Spam": [b"7", b"8"]},
+            messages={("[Gmail]/Spam", b"7"): raw, ("[Gmail]/Spam", b"8"): raw},
+        )
+        cfg = {"server": "x", "port": 993, "user": "u", "password": "p", "rescue_label": "R"}
+        with mock.patch.object(gsw.imaplib, "IMAP4_SSL", return_value=fake), \
+                mock.patch.object(gsw, "extract_email_summary", side_effect=self._summary_breaking_first_mail()):
+            res = gsw.scan_gmail_spam(cfg, "k", {}, dry_run=True, classifier_fn=self._classifier)
+        self.assertEqual((res["checked"], res["skipped"], res["kept_spam"]), (1, 1, 1))
+
+    def test_gmail_state_is_saved_even_if_the_scan_aborts(self):
+        def scan(_cfg, _key, entries, **_kwargs):
+            entries["<schon-geloescht@x>"] = {"ts": time.time(), "action": "trash", "rescued": False}
+            raise RuntimeError("Verbindung weg")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = os.path.join(tmp, "state.json")
+            argv = ["gmail_spam_watcher.py", "--env-file", os.path.join(tmp, "none.env"), "--state-file", state_file]
+            env = {"DEEPSEEK_API_KEY": "k", "GMAIL_IMAP_USER": "u", "GMAIL_IMAP_APP_PASSWORD": "p"}
+            with mock.patch.object(sys, "argv", argv), mock.patch.dict(os.environ, env), \
+                    mock.patch.object(gsw, "LOCK_FILE", os.path.join(tmp, "lock")), \
+                    mock.patch.object(gsw, "scan_gmail_spam", side_effect=scan), \
+                    mock.patch.object(gsw, "notify_watcher_error"):
+                self.assertEqual(gsw.main(), 1)
+            with open(state_file) as fh:
+                self.assertIn("<schon-geloescht@x>", json.load(fh)["entries"])
+
+    def test_freescout_threads_are_limited_per_ticket_not_for_all_tickets(self):
+        eager = fsw.PHP_LIST_SPAM_SCRIPT.split("'threads' => function", 1)[1].split("}])", 1)[0]
+        self.assertNotIn("->limit(", eager)
+        self.assertIn("$c->threads->take(3)", fsw.PHP_LIST_SPAM_SCRIPT)
+
+    def test_freescout_watcher_reads_password_with_percent(self):
+        fake = FakeImap()
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = os.path.join(tmp, "config.ini")
+            with open(config_path, "w") as fh:
+                fh.write("[imap]\nserver = x\nport = 993\nuser = u\npassword = ab%cd\n")
+            argv = ["freescout_spam_watcher.py", "--source", "imap", "--config", config_path,
+                    "--state-file", os.path.join(tmp, "state.json")]
+            with mock.patch.object(sys, "argv", argv), mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "k"}), \
+                    mock.patch.object(fsw, "LOCK_FILE", os.path.join(tmp, "lock")), \
+                    mock.patch.object(fsw.imaplib, "IMAP4_SSL", return_value=fake), \
+                    mock.patch.object(fsw, "notify_watcher_error") as alarm:
+                self.assertEqual(fsw.main(), 0)
+        self.assertIn(("login", "u"), fake.calls)
+        alarm.assert_not_called()
 
 
 if __name__ == "__main__":

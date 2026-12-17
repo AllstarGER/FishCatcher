@@ -326,5 +326,57 @@ class TerminplanerFailureTests(unittest.TestCase):
         self.alarm.assert_not_called()
 
 
+class ReviewFindingsTests(unittest.TestCase):
+    """Befunde 11, 17, 20 aus dem Review vom 15.12.2026."""
+
+    def test_encoded_comma_in_display_name_keeps_the_address(self):
+        msg = email.message_from_bytes(build_ics_invite_email())
+        msg.replace_header("From", "=?utf-8?q?M=C3=BCller=2C_Hans?= <hans@firma.de>")
+        payload = w.extract_teams_mail_payload(msg.as_bytes(), imap_uid=1)
+        self.assertEqual((payload["from_name"], payload["from_email"]), ("Müller, Hans", "hans@firma.de"))
+
+    def test_api_key_lookup_ignores_other_keys_ending_in_api_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            eco = pathlib.Path(tmp) / "ecosystem.config.js"
+            eco.write_text("env: {\n  PMS_API_KEY: 'falsch',\n  'API_KEY': 'richtig',\n}\n")
+            cfg = configparser.RawConfigParser()
+            cfg["teams_watcher"] = {"ecosystem_config": str(eco)}
+            with patch.dict(w.os.environ, {"TERMINPLANER_API_KEY": ""}):
+                self.assertEqual(w.load_terminplaner_config(cfg)[1], "richtig")
+
+    def test_failed_search_never_stores_uid_zero(self):
+        class FakeIMAP:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def login(self, *args, **kwargs):
+                return "OK", []
+
+            select = logout = login
+
+            def response(self, code):
+                return code, [b"778"]
+
+            def uid(self, cmd, *args):
+                return "NO", [b"busy"]
+
+        cfg = configparser.RawConfigParser()
+        cfg["imap"] = {"server": "imap.test", "port": "993", "user": "u", "password": "p"}
+        cfg["teams_watcher"] = {"terminplaner_api_key": "k"}
+        with tempfile.TemporaryDirectory() as tmp:
+            state = pathlib.Path(tmp) / "last"
+            uidval = pathlib.Path(tmp) / "uidval"
+            with patch.object(w, "STATE_FILE", str(state)), patch.object(w, "UIDVALIDITY_FILE", str(uidval)), \
+                    patch.object(w.imaplib, "IMAP4_SSL", FakeIMAP):
+                # .last_uid fehlt (Erststart)
+                self.assertEqual(w.run_watcher(cfg), 1)
+                self.assertFalse(state.exists())
+                # UIDVALIDITY geändert
+                state.write_text("100")
+                uidval.write_text("777")
+                self.assertEqual(w.run_watcher(cfg), 1)
+                self.assertEqual((state.read_text(), uidval.read_text()), ("100", "777"))
+
+
 if __name__ == "__main__":
     unittest.main()

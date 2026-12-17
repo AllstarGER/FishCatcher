@@ -21,7 +21,10 @@ import unicodedata
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, urlparse
 from email.utils import parseaddr
-from spam_watcher_common import HTML_EXTENSIONS, extract_links, html_to_plain_text, imap_expunge_single_uid, is_html_part, safe_get_filename
+from spam_watcher_common import (
+    HTML_EXTENSIONS, extract_links, html_to_plain_text, imap_expunge_single_uid, is_html_part, load_json_state,
+    parse_address_header, safe_get_filename, save_json_state,
+)
 
 # --- Konfiguration ---
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.ini")
@@ -30,6 +33,8 @@ LOG_FILE = "/var/log/fishcatcher.log"
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".last_uid")
 UIDVALIDITY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".uidvalidity")
 RESCUED_REGISTRY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".rescued_message_ids.json")
+MOVE_FAILURES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".move_failures.json")
+MAX_MOVE_ATTEMPTS = 3
 DEFAULT_SPAM_FOLDER = "Spam"
 DEFAULT_SPAMASSASSIN_THRESHOLD = 8.0
 DEFAULT_SPAMASSASSIN_TIMEOUT = 20
@@ -758,8 +763,8 @@ def check_auth_results(msg):
 
 def check_from_reply_mismatch(msg):
     """Prüft ob From-Domain und Reply-To-Domain unterschiedlich sind (Subdomains erlaubt)."""
-    from_addr = parseaddr(decode_mime_header(header_text(msg, "From")))[1].lower()
-    reply_to = parseaddr(decode_mime_header(header_text(msg, "Reply-To")))[1].lower()
+    from_addr = parse_address_header(header_text(msg, "From"))[1].lower()
+    reply_to = parse_address_header(header_text(msg, "Reply-To"))[1].lower()
     if not reply_to or not from_addr:
         return 0
     from_domain = normalize_domain(from_addr.split("@")[-1]) if "@" in from_addr else ""
@@ -887,7 +892,7 @@ def check_encoding_tricks(msg):
     """
     from_header = decode_mime_header(header_text(msg, "From"))
     subject = decode_mime_header(header_text(msg, "Subject"))
-    display_name = parseaddr(from_header)[0] or from_header
+    display_name = parse_address_header(header_text(msg, "From"))[0] or from_header
     if has_invisible_chars(display_name) or has_invisible_chars(subject):
         return 45
     if MIXED_SCRIPT_WORD_PATTERN.search(display_name) or MIXED_SCRIPT_WORD_PATTERN.search(subject):
@@ -905,7 +910,7 @@ def check_freemail_institution(msg):
     if not domain_matches(from_domain, FREEMAIL_DOMAINS):
         return 0
     score = 0
-    display_name = parseaddr(decode_mime_header(header_text(msg, "From")))[0]
+    display_name = parse_address_header(header_text(msg, "From"))[0]
     display_text = normalize_match_text(display_name)
     if display_text and "@" not in display_text and INSTITUTIONAL_DISPLAY_PATTERN.search(display_text):
         score += 25
@@ -1006,14 +1011,13 @@ def get_brand_spoofing_score(msg, body=None):
         body = get_body(msg)
 
     subject = decode_mime_header(header_text(msg, "Subject"))
-    from_header = decode_mime_header(header_text(msg, "From"))
-    display_name = parseaddr(from_header)[0]
+    display_name, from_addr = parse_address_header(header_text(msg, "From"))
     from_domain = get_from_domain(msg)
     from_tld = get_domain_tld(from_domain)
     subject_text = normalize_match_text(subject)
     display_text = normalize_match_text(display_name)
     body_text = normalize_match_text((body or "")[:3000])
-    from_addr = parseaddr(from_header)[1].lower()
+    from_addr = from_addr.lower()
     local_part = from_addr.split("@", 1)[0] if "@" in from_addr else ""
     local_text = normalize_match_text(re.sub(r"[-_.+]+", " ", local_part))
 
@@ -1115,8 +1119,7 @@ def sender_domain_matches_generic_bank_claim(from_domain, claim_tokens):
 
 def get_bank_claim_parts(msg):
     subject = decode_mime_header(header_text(msg, "Subject"))
-    from_header = decode_mime_header(header_text(msg, "From"))
-    display_name = parseaddr(from_header)[0]
+    display_name = parse_address_header(header_text(msg, "From"))[0]
     return subject, display_name
 
 
@@ -1131,8 +1134,7 @@ def get_bank_sender_claim_mismatch_score(msg, body=None):
         return 0
 
     has_context = text_has_bank_abuse_context(subject, body[:1000])
-    from_header = decode_mime_header(header_text(msg, "From"))
-    from_addr = parseaddr(from_header)[1].lower()
+    from_addr = parse_address_header(header_text(msg, "From"))[1].lower()
     local_part = from_addr.split("@", 1)[0] if "@" in from_addr else ""
     local_text = re.sub(r"[-_.+]+", " ", local_part)
     display_known = brand_pattern_matches(BANK_BRAND_PATTERNS, display_name)
@@ -1525,7 +1527,10 @@ def check_uidvalidity(conn, last_uid):
             stored = f.read().strip()
     if stored and stored != current:
         status, search = conn.uid("SEARCH", None, "ALL")
-        uids = search[0].split() if status == "OK" and search[0] else []
+        if status != "OK":
+            # Nie 0 speichern: der naechste Lauf wuerde den ganzen Altbestand (~12.000 Mails) pruefen
+            raise RuntimeError(f"UIDVALIDITY geaendert ({stored} -> {current}), aber SEARCH fehlgeschlagen ({status})")
+        uids = search[0].split() if search and search[0] else []
         new_last = max((int(u) for u in uids), default=0)
         log.warning(f"UIDVALIDITY geaendert ({stored} -> {current}); setze last_uid {last_uid} -> {new_last}, Backlog wird uebersprungen")
         notify_failure(RuntimeError(f"UIDVALIDITY geaendert ({stored} -> {current}), Backlog bis UID {new_last} uebersprungen"))
@@ -1578,12 +1583,30 @@ def expunge_single_uid(imap_conn, uid):
     return imap_expunge_single_uid(imap_conn, uid, logger=log)
 
 
+def copy_failed(uid, folder_name, result):
+    """COPY abgelehnt (z. B. Quota): Lauf abbrechen, damit die UID nicht als erledigt gilt und der naechste
+    Lauf es erneut versucht. Nach MAX_MOVE_ATTEMPTS Laeufen weiter mit der naechsten Mail (False)."""
+    uid_int = int(uid)
+    failures = load_json_state(MOVE_FAILURES_FILE)
+    runs = int(failures.get("runs") or 0) + 1 if failures.get("uid") == uid_int else 1
+    save_json_state(MOVE_FAILURES_FILE, {"uid": uid_int, "runs": runs})
+    error = RuntimeError(
+        f"COPY von UID {uid_int} nach '{folder_name}' fehlgeschlagen ({result[0]} {result[1]!r:.200}), "
+        f"Mail bleibt in INBOX (Versuch {runs}/{MAX_MOVE_ATTEMPTS})"
+    )
+    if runs < MAX_MOVE_ATTEMPTS:
+        raise error
+    log.error(f"{error}; gebe auf, weiter mit der naechsten Mail")
+    notify_failure(error)
+    return False
+
+
 def move_to_folder(imap_conn, uid, folder_name):
     """Verschiebt eine Mail sicher in den angegebenen IMAP-Ordner."""
     quoted_folder = quote_imap_mailbox(folder_name)
     result = imap_conn.uid("COPY", uid, quoted_folder)
     if result[0] != "OK":
-        return False
+        return copy_failed(uid, folder_name, result)
     store_status, _ = imap_conn.uid("STORE", uid, "+FLAGS.SILENT", "(\\Deleted)")
     if store_status != "OK":
         log.warning(f"Konnte UID {uid} nach COPY nicht als \\Deleted markieren ({store_status})")
@@ -1689,7 +1712,9 @@ def process_mailbox(config):
         if last_uid is None:
             # Fehlende/leere .last_uid darf niemals alle ~12.000 Altmails durchscannen!
             status, search = conn.uid("SEARCH", None, "ALL")
-            all_uids = search[0].split() if status == "OK" and search and search[0] else []
+            if status != "OK":
+                raise RuntimeError(f".last_uid fehlt, SEARCH fehlgeschlagen ({status}); nichts gespeichert")
+            all_uids = search[0].split() if search and search[0] else []
             new_last = max((int(u) for u in all_uids), default=0)
             save_last_uid(new_last)
             log.warning(f".last_uid fehlte/ungueltig — initialisiere auf aktuelle max UID {new_last}, Backlog wird uebersprungen")

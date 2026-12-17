@@ -23,10 +23,10 @@ import urllib.request
 from datetime import datetime, timezone
 from email.errors import HeaderParseError
 from email.header import decode_header
-from email.utils import parseaddr
 from spam_watcher_common import (
     load_json_state,
     notify_watcher_error,
+    parse_address_header,
     safe_get_filename,
     save_json_state,
     send_telegram_notification,
@@ -396,7 +396,7 @@ def should_skip_message(msg):
     auto_sub = str(msg.get("Auto-Submitted", "") or "").strip().lower()
     if auto_sub and auto_sub != "no":
         return True
-    from_email = parseaddr(decode_mime_header(msg.get("From", "")))[1].lower().strip()
+    from_email = parse_address_header(msg.get("From", ""))[1].lower().strip()
     if from_email in SKIP_FROM_ADDRESSES:
         return True
     if any(from_email.startswith(prefix) for prefix in SKIP_FROM_PREFIXES):
@@ -420,8 +420,7 @@ def extract_teams_mail_payload(raw_email, imap_uid=None):
     if should_skip_message(msg):
         return None
 
-    from_decoded = decode_mime_header(msg.get("From", ""))
-    from_name, from_email = parseaddr(from_decoded)
+    from_name, from_email = parse_address_header(msg.get("From", ""))
     from_email = (from_email or "").strip().lower()
     from_name = (from_name or "").strip()
     subject = decode_mime_header(msg.get("Subject", ""))
@@ -673,7 +672,10 @@ def sync_uidvalidity(conn, last_uid, uidvalidity_file=None, state_file=None, dry
             stored = ""
     if stored and stored != current:
         status, search = conn.uid("SEARCH", None, "ALL")
-        uids = search[0].split() if status == "OK" and search[0] else []
+        if status != "OK":
+            # Nie 0 speichern: der nächste Lauf würde den ganzen Altbestand prüfen
+            raise RuntimeError(f"UIDVALIDITY geändert ({stored} -> {current}), aber SEARCH fehlgeschlagen ({status})")
+        uids = search[0].split() if search and search[0] else []
         new_last = max((int(u) for u in uids), default=0)
         log.warning(f"UIDVALIDITY geändert ({stored} -> {current}); setze last_uid {last_uid} -> {new_last}")
         if not dry_run:
@@ -703,7 +705,7 @@ def load_terminplaner_config(config):
         if eco_path and os.path.exists(eco_path):
             try:
                 with open(eco_path, "r", encoding="utf-8") as fh:
-                    m = re.search(r"""['"]?API_KEY['"]?\s*:\s*['"]([^'"]+)['"]""", fh.read())
+                    m = re.search(r"""(?<![A-Za-z0-9_])['"]?API_KEY['"]?\s*:\s*['"]([^'"]+)['"]""", fh.read())
                     if m:
                         api_key = m.group(1).strip()
             except OSError:
@@ -827,11 +829,18 @@ def run_watcher(config, backfill_uids=None, dry_run=False):
             target_uids = [str(u).encode() for u in backfill_uids]
             advance_state = False
         else:
-            last_uid = sync_uidvalidity(conn, get_last_uid(), dry_run=dry_run)
+            try:
+                last_uid = sync_uidvalidity(conn, get_last_uid(), dry_run=dry_run)
+            except RuntimeError as exc:
+                log.error(str(exc))
+                return 1
             if last_uid is None:
                 # Erststart: aktuellen Stand merken, keinen alten Backlog durchlaufen.
                 status, search = conn.uid("SEARCH", None, "ALL")
-                all_uids = search[0].split() if status == "OK" and search[0] else []
+                if status != "OK":
+                    log.error(f"Erststart: SEARCH fehlgeschlagen ({status}), nichts gespeichert")
+                    return 1
+                all_uids = search[0].split() if search and search[0] else []
                 max_uid = max((int(u) for u in all_uids), default=0)
                 if not dry_run:
                     save_last_uid(max_uid)

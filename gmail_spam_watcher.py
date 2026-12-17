@@ -216,7 +216,13 @@ def scan_gmail_spam(
                 continue
 
             raw_email = msg_data[0][1]
-            mail = extract_email_summary(raw_email)
+            try:
+                mail = extract_email_summary(raw_email)
+            except Exception as exc:
+                # Eine kaputte Mail darf die übrigen nicht blockieren
+                log.error(f"Gmail UID {uid.decode()}: Mail nicht lesbar, überspringe: {exc}", exc_info=True)
+                summary["skipped"] += 1  # nicht "errors": das zählt als KI-Ausfall
+                continue
             state_key = mail["message_id"] or mail["raw_sha256"]
             prev = state_entries.get(state_key)
 
@@ -401,16 +407,17 @@ def main():
             dry_run=args.dry_run,
             recheck=args.recheck,
         )
+        outage = classifier_outage(state, res)
     except Exception as exc:
         log.error(f"Gmail-Spam-Prüfung fehlgeschlagen: {exc}", exc_info=True)
         print(f"Fehler: {exc}", file=sys.stderr)
         if not args.dry_run:
             notify_watcher_error("gmail-spam-watcher", "Gmail-Spam-Wächter Fehler", str(exc), logger=log)
         return 1
-
-    outage = classifier_outage(state, res)
-    if not args.dry_run:
-        save_json_state(args.state_file, {"entries": entries, "failed_runs": state.get("failed_runs", 0)})
+    finally:
+        # Auch nach Abbruch: schon gerettete/gelöschte Mails nicht vergessen (Anti-Ping-Pong)
+        if not args.dry_run:
+            save_json_state(args.state_file, {"entries": entries, "failed_runs": state.get("failed_runs", 0)})
 
     report_text, _, _ = format_report(res, dry_run=args.dry_run)
     log.info(report_text.replace("\n", " | "))
