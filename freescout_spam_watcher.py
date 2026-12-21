@@ -143,7 +143,7 @@ foreach ($conversations as $c) {
             $linkHtml .= implode('', $m[0]);
         }
         $text = html_entity_decode(strip_tags((string)$t->body), ENT_QUOTES | ENT_HTML5, 'UTF-8');
-        $text = trim(preg_replace('/[ \t]+/', ' ', preg_replace('/\R+/', "\n", $text)));
+        $text = trim(preg_replace('/[ \t]+/u', ' ', preg_replace('/\R+/u', "\n", $text)));
         if ($text !== '') {
             $bodies[] = $text;
         }

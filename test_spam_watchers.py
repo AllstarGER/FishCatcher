@@ -9,6 +9,8 @@ import configparser
 import email
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -479,6 +481,16 @@ class ReviewFindingsTests(unittest.TestCase):
         eager = fsw.PHP_LIST_SPAM_SCRIPT.split("'threads' => function", 1)[1].split("}])", 1)[0]
         self.assertNotIn("->limit(", eager)
         self.assertIn("$c->threads->take(3)", fsw.PHP_LIST_SPAM_SCRIPT)
+
+    @unittest.skipUnless(shutil.which("php"), "php fehlt")
+    def test_freescout_thread_text_keeps_utf8_intact(self):
+        # \R ohne /u trifft das Byte 0x85 in "х" (D1 85), "Å" (C3 85) oder "ą" (C4 85) und zerstört UTF-8;
+        # json_encode liefert dann false und der ganze Abruf scheitert (echtes Ticket auf baz-west, 21.12.2026).
+        line = next(l.strip() for l in fsw.PHP_LIST_SPAM_SCRIPT.splitlines() if l.strip().startswith("$text = trim("))
+        php = "$text = stream_get_contents(STDIN);\n" + line + "\necho json_encode($text, JSON_UNESCAPED_UNICODE);"
+        res = subprocess.run(["php", "-r", php], input="Здравствуйте,\r\n\r\nхорошо  Ånes\tą",
+                             capture_output=True, text=True, check=True)
+        self.assertEqual(res.stdout, '"Здравствуйте,\\nхорошо Ånes ą"')
 
     def test_freescout_skips_tickets_staff_marked_as_spam(self):
         # Von Hand als Spam markiert ist Spam (Entscheidung 18.12.2026, Befund 16): FreeScout legt dabei eine
