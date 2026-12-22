@@ -9,8 +9,6 @@ import configparser
 import email
 import json
 import os
-import shutil
-import subprocess
 import sys
 import tempfile
 import time
@@ -35,6 +33,94 @@ PHISHING_WITH_HARMLESS_TEXT = (
     b"Content-Disposition: attachment; filename=r.html\r\n\r\n"
     b'<form action="https://anhang.example/x"></form>\r\n--b--\r\n'
 )
+
+
+# Kleines FreeScout für PHP_LIST_SPAM_SCRIPT: Eloquent-Verhalten auf Arrays statt Datenbank. Wie im echten Laravel 5.5
+# gilt ein limit() beim Eager Loading für alle Tickets zusammen. Unbekannte Methoden brechen mit PHP-Fehler ab.
+FAKE_FREESCOUT_PHP = r"""<?php
+namespace Carbon { class Carbon {
+    static function now() { return new self; }
+    function subDays($d) { return gmdate('Y-m-d H:i:s', time() - 86400 * $d); }
+} }
+namespace App {
+class Rows extends \ArrayIterator { function take($n) { return new self(array_slice($this->getArrayCopy(), 0, $n)); } }
+class Query {
+    public $outer; private $rows, $tests = [], $with = [], $order, $limit;
+    function __construct($rows) { $this->rows = $rows; }
+    private static function col($c) { return substr(strrchr(".$c", '.'), 1); }
+    private function test($f) { $this->tests[] = $f; return $this; }
+    function select($x) { return $this; }
+    function from($table) { $this->rows = \DB::rows($table); return $this; }
+    function where($c, $op, $v = null) {
+        if (func_num_args() == 2) { [$op, $v] = ['=', $op]; }
+        $c = self::col($c);
+        if ($op === '=') return $this->test(fn($r) => $r->$c !== null && $r->$c == $v);
+        if ($op === '>=') return $this->test(fn($r) => $r->$c !== null && $r->$c >= $v);
+        throw new \Exception("Operator $op");
+    }
+    function whereIn($c, $vs) { $c = self::col($c); return $this->test(fn($r) => in_array($r->$c, $vs)); }
+    function whereNotNull($c) { $c = self::col($c); return $this->test(fn($r) => $r->$c !== null); }
+    function whereColumn($a, $b) { $a = self::col($a); $b = self::col($b); return $this->test(fn($r) => $r->$a == $this->outer->$b); }
+    function whereNotExists($f) {
+        return $this->test(function ($r) use ($f) { $q = new self([]); $q->outer = $r; $f($q); return !count($q->get()); });
+    }
+    function with($w) { $this->with = $w; return $this; }
+    function orderBy($c, $dir = 'asc') { $this->order = [$c, $dir === 'desc' ? -1 : 1]; return $this; }
+    function limit($n) { $this->limit = $n; return $this; }
+    function get() {
+        $rows = array_values(array_filter($this->rows, function ($r) { foreach ($this->tests as $t) if (!$t($r)) return false; return true; }));
+        if ($this->order) { [$c, $d] = $this->order; usort($rows, fn($a, $b) => $d * ($a->$c <=> $b->$c)); }
+        if ($this->limit !== null) $rows = array_slice($rows, 0, $this->limit);
+        if (isset($this->with['threads'])) {
+            $ids = array_column($rows, 'id');
+            $q = new self(array_filter(\DB::rows('threads'), fn($t) => in_array($t->conversation_id, $ids)));
+            $this->with['threads']($q);
+            $threads = $q->get()->getArrayCopy();
+            foreach ($rows as $r) $r->threads = new Rows(array_values(array_filter($threads, fn($t) => $t->conversation_id == $r->id)));
+        }
+        return new Rows($rows);
+    }
+}
+class Conversation { const STATUS_SPAM = 4, STATE_PUBLISHED = 2; static function with($w) { return (new Query(\DB::rows('conversations')))->with($w); } }
+class Thread { const TYPE_CUSTOMER = 1, TYPE_MESSAGE = 2, TYPE_NOTE = 3, TYPE_LINEITEM = 4, ACTION_TYPE_STATUS_CHANGED = 1, STATUS_SPAM = 4; }
+}
+namespace {
+class DB {
+    static $data;
+    static function raw($x) { return $x; }
+    static function rows($table) { return self::$data->$table; }
+}
+DB::$data = json_decode(file_get_contents(__DIR__ . '/../data.json'));
+}
+"""
+
+
+def list_freescout_spam(threads_by_ticket):
+    """Führt PHP_LIST_SPAM_SCRIPT über den echten Aufrufweg aus, mit sh statt ssh. {Ticket: [Thread, …]} → {Ticket: Text}."""
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    data = {"conversations": [], "threads": []}
+    for cid, threads in threads_by_ticket.items():
+        data["conversations"].append({
+            "id": cid, "number": cid, "mailbox_id": 1, "subject": "s", "customer": None, "customer_email": "k@firma.de",
+            "preview": "", "created_at": now, "updated_at": now, "threads_count": 1, "status": 4, "state": 2})
+        for n, thread in enumerate(threads):
+            data["threads"].append({"conversation_id": cid, "created_at": f"2026-12-01 08:00:{n:02d}", "type": 1, "body": "",
+                                    "action_type": None, "status": 1, "created_by_user_id": None, **thread})
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, content in {
+            "data.json": json.dumps(data),
+            "vendor/autoload.php": FAKE_FREESCOUT_PHP,
+            "bootstrap/app.php": "<?php return new class { function make($c) { return $this; } function bootstrap() {} };",
+            "ssh": '#!/bin/sh\nfor cmd; do :; done\nexec sh -c "$cmd"\n',
+        }.items():
+            path = os.path.join(tmp, name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(content)
+        os.chmod(os.path.join(tmp, "ssh"), 0o700)
+        with mock.patch.object(fsw, "SSH_BIN", os.path.join(tmp, "ssh")), mock.patch.object(fsw, "FREESCOUT_DIR", tmp):
+            res = fsw.run_remote_php_json(fsw.PHP_LIST_SPAM_SCRIPT, {"days": 3})
+    return {c["id"]: c["body_excerpt"] for c in res["conversations"]}
 
 
 class FakeImap:
@@ -477,28 +563,32 @@ class ReviewFindingsTests(unittest.TestCase):
             with open(state_file) as fh:
                 self.assertIn("<schon-geloescht@x>", json.load(fh)["entries"])
 
+    @unittest.skipUnless(os.path.exists("/usr/bin/php"), "php fehlt")
     def test_freescout_threads_are_limited_per_ticket_not_for_all_tickets(self):
-        eager = fsw.PHP_LIST_SPAM_SCRIPT.split("'threads' => function", 1)[1].split("}])", 1)[0]
-        self.assertNotIn("->limit(", eager)
-        self.assertIn("$c->threads->take(3)", fsw.PHP_LIST_SPAM_SCRIPT)
+        tickets = {cid: [{"body": f"{cid}-{n}"} for n in range(4)] for cid in (1, 2)}
+        self.assertEqual(list_freescout_spam(tickets), {1: "1-0\n---\n1-1\n---\n1-2", 2: "2-0\n---\n2-1\n---\n2-2"})
 
-    @unittest.skipUnless(shutil.which("php"), "php fehlt")
+    @unittest.skipUnless(os.path.exists("/usr/bin/php"), "php fehlt")
     def test_freescout_thread_text_keeps_utf8_intact(self):
         # \R ohne /u trifft das Byte 0x85 in "х" (D1 85), "Å" (C3 85) oder "ą" (C4 85) und zerstört UTF-8;
         # json_encode liefert dann false und der ganze Abruf scheitert (echtes Ticket auf baz-west, 21.12.2026).
-        line = next(l.strip() for l in fsw.PHP_LIST_SPAM_SCRIPT.splitlines() if l.strip().startswith("$text = trim("))
-        php = "$text = stream_get_contents(STDIN);\n" + line + "\necho json_encode($text, JSON_UNESCAPED_UNICODE);"
-        res = subprocess.run(["php", "-r", php], input="Здравствуйте,\r\n\r\nхорошо  Ånes\tą",
-                             capture_output=True, text=True, check=True)
-        self.assertEqual(res.stdout, '"Здравствуйте,\\nхорошо Ånes ą"')
+        self.assertEqual(list_freescout_spam({1: [{"body": "Здравствуйте,\r\n\r\nхорошо  Ånes\tą"}]}),
+                         {1: "Здравствуйте,\nхорошо Ånes ą"})
 
+    @unittest.skipUnless(os.path.exists("/usr/bin/php"), "php fehlt")
     def test_freescout_skips_tickets_staff_marked_as_spam(self):
         # Von Hand als Spam markiert ist Spam (Entscheidung 18.12.2026, Befund 16): FreeScout legt dabei eine
         # Statuszeile mit status=Spam und created_by_user_id an; solche Tickets fasst der Wächter nicht an.
-        query = fsw.PHP_LIST_SPAM_SCRIPT.split("->where('status', \\App\\Conversation::STATUS_SPAM)", 1)[1].split("->get()", 1)[0]
-        self.assertIn("whereNotExists", query)
-        for part in ("TYPE_LINEITEM", "ACTION_TYPE_STATUS_CHANGED", "Thread::STATUS_SPAM", "whereNotNull('created_by_user_id')"):
-            self.assertIn(part, query)
+        mail = {"body": "Text"}
+        by_staff = {"type": 4, "action_type": 1, "status": 4, "created_by_user_id": 7}
+        self.assertEqual(set(list_freescout_spam({
+            1: [mail, by_staff],
+            2: [mail],
+            3: [mail, {**by_staff, "created_by_user_id": None}],  # Automatik
+            4: [mail, {**by_staff, "status": 1}],                 # von Hand auf aktiv gesetzt
+            5: [mail, {**by_staff, "action_type": 2}],            # andere Aktion
+            6: [mail, {**by_staff, "type": 2}],                   # Antwort, keine Statuszeile
+        })), {2, 3, 4, 5, 6})
 
     def test_freescout_watcher_reads_password_with_percent(self):
         fake = FakeImap()
